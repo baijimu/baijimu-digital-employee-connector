@@ -27,6 +27,7 @@ pub(crate) struct CodexClient {
     state_dir: PathBuf,
     runtime: Mutex<ClientRuntime>,
     lifecycle: Mutex<()>,
+    retired: AtomicBool,
     events: Arc<EventStore>,
 }
 
@@ -120,6 +121,7 @@ impl CodexClient {
             state_dir,
             runtime: Mutex::new(runtime),
             lifecycle: Mutex::new(()),
+            retired: AtomicBool::new(false),
             events: Arc::new(EventStore::new()),
         }
     }
@@ -206,6 +208,9 @@ impl CodexClient {
             .lifecycle
             .lock()
             .map_err(|_| HttpError::internal("Codex app-server 生命周期锁异常"))?;
+        if self.retired.load(Ordering::Acquire) {
+            return Err(HttpError::new(409, "数字员工已在本机停止，请重新发起请求"));
+        }
         self.refresh_active_home_locked();
         if let Some(session) = self.current_ready_session() {
             return Ok(session);
@@ -246,9 +251,7 @@ impl CodexClient {
     }
 
     fn refresh_active_home_locked(&self) {
-        // The remote connector has one process-wide client bound to the device's
-        // system Codex state. Platform workspace identity is authorization
-        // context and never selects a different Codex home.
+        // Each employee uses the same private Codex home across its authorized workspaces.
     }
 
     pub(crate) fn refresh_active_home(&self) {
@@ -269,7 +272,11 @@ impl CodexClient {
     }
 
     fn start_process_locked(&self) -> Result<Arc<ProcessSession>, HttpError> {
-        let inspection = match codex_binary::inspect() {
+        let runtime = child_process::private_dir(&self.state_dir, "runtime")
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+        child_process::private_dir(&runtime, "codex")
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+        let inspection = match codex_binary::inspect(&runtime) {
             Ok(inspection) => inspection,
             Err(error) => {
                 let message = error.to_string();
@@ -334,12 +341,17 @@ impl CodexClient {
             self.options.extra_args.clone()
         };
         let mut command = Command::new(codex_binary::command());
-        child_process::isolate_from_connector_environment(&mut command);
+        child_process::private_environment(&mut command, &self.state_dir.join("runtime"))
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
         let mut child = command
             .args(["-c", "cli_auth_credentials_store=\"file\""])
+            .args(["-c", "allow_login_shell=false"])
             .args(args)
-            .env_remove("OPENAI_API_KEY")
-            .env_remove("CODEX_API_KEY")
             .env("CODEX_HOME", active_home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -404,6 +416,11 @@ impl CodexClient {
         after: Option<&event_store::StreamCursor>,
     ) -> event_store::StreamSubscription {
         self.events.subscribe(after)
+    }
+
+    pub(crate) fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+        self.shutdown();
     }
 
     pub(crate) fn shutdown(&self) {
@@ -522,7 +539,7 @@ impl ProcessSession {
                     Err(error) => {
                         events.push(
                             "connector/parseError",
-                            json!({"line": trimmed, "error": error.to_string()}),
+                            json!({"lineNumber":error.line(),"column":error.column()}),
                         );
                         continue;
                     }
@@ -559,7 +576,8 @@ impl ProcessSession {
                 };
                 let _ = sender.send(result);
             } else {
-                events.push("connector/unmatchedResponse", value);
+                // A late account/login response may contain an authorization URL.
+                events.push("connector/unmatchedResponse", serde_json::json!({"id":id}));
             }
         } else {
             let method = value
@@ -595,7 +613,9 @@ impl ProcessSession {
                     }
                 }
             }
-            events.push(&method, params);
+            if !method.starts_with("account/") && !method.starts_with("auth/") {
+                events.push(&method, params);
+            }
         }
     }
 
@@ -629,12 +649,31 @@ impl ProcessSession {
     }
 
     fn shutdown(&self) {
-        if let Ok(mut stdin) = self.stdin.lock() {
-            stdin.take();
-        }
+        // Terminate first: a writer can be blocked on a full stdin pipe.
         if let Ok(mut child) = self.child.lock() {
             if let Some(mut child) = child.take() {
-                let _ = child.kill();
+                if matches!(child.try_wait(), Ok(None)) {
+                    #[cfg(unix)]
+                    {
+                        // This process alone owns the process group created above.
+                        if let Ok(pid) = i32::try_from(child.id()) {
+                            if pid > 1 {
+                                unsafe {
+                                    libc::kill(-pid, libc::SIGKILL);
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        let _ = Command::new("taskkill.exe")
+                            .creation_flags(0x08000000)
+                            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+                            .output();
+                    }
+                    let _ = child.kill();
+                }
                 let status = child.wait().ok();
                 self.set_exit(json!({
                     "code": status.as_ref().and_then(|status| status.code()),

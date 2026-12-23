@@ -13,6 +13,8 @@ struct Identity {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Configuration {
     working_directory: String,
+    #[serde(default)]
+    git_worktree: Option<bool>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -39,6 +41,7 @@ pub(crate) fn handle(
         (
             "POST",
             "/management/employee/register"
+            | "/management/employee/stop"
             | "/management/employee/update"
             | "/management/employee/configure"
             | "/management/employee/authorize",
@@ -48,15 +51,17 @@ pub(crate) fn handle(
 }
 
 fn read(state: &AppState) -> Result<Value, HttpError> {
-    Ok(json!({"employee":employee::load(state.client.state_dir())?}))
+    let client = state.client()?;
+    let employee = employee::load(client.state_dir())?;
+    Ok(json!({"employee":employee,"taskRoot":client.state_dir().join("worktrees")}))
 }
 
 fn change(path: &str, body: &Value, state: &AppState) -> Result<Value, HttpError> {
-    let _guard = state
+    let mut client = state
         .runtime_operation
         .write()
         .map_err(|_| HttpError::internal("员工配置锁异常"))?;
-    let directory = state.client.state_dir();
+    let directory = client.state_dir();
     let mut employee = if path == "/management/employee/register" {
         if employee::load(directory)?.is_some() {
             return Err(HttpError::new(409, "员工已注册，请修改现有员工"));
@@ -66,7 +71,9 @@ fn change(path: &str, body: &Value, state: &AppState) -> Result<Value, HttpError
     } else {
         employee::require(directory)?
     };
+    let mut retire = path == "/management/employee/stop";
     match path {
+        "/management/employee/stop" => employee.enabled = false,
         "/management/employee/update" => {
             let identity: Identity = decode(body)?;
             employee.name = identity.name;
@@ -77,6 +84,23 @@ fn change(path: &str, body: &Value, state: &AppState) -> Result<Value, HttpError
             let configuration: Configuration = decode(body)?;
             let prepared =
                 crate::project_preparation::local_directory(&configuration.working_directory)?;
+            let isolated = configuration.git_worktree.unwrap_or(employee.git_worktree);
+            if isolated {
+                crate::worktrees::validate_source(directory, &prepared.directory)?;
+            }
+            let changed = employee.working_directory.as_ref() != Some(&prepared.directory)
+                || employee.git_worktree != isolated;
+            if changed
+                && employee.working_directory.is_some()
+                && client.status()["appServer"]["running"] == true
+            {
+                return Err(HttpError::new(
+                    409,
+                    "请先在本机停止执行，再切换目录或协作模式",
+                ));
+            }
+            retire = changed && employee.working_directory.is_some();
+            employee.git_worktree = isolated;
             employee.working_directory = Some(prepared.directory);
         }
         "/management/employee/authorize" => {
@@ -104,5 +128,12 @@ fn change(path: &str, body: &Value, state: &AppState) -> Result<Value, HttpError
         _ => (),
     }
     employee::save(directory, &employee)?;
-    Ok(json!({"employee":employee}))
+    if retire {
+        state.close_streams(|_| false);
+        client.retire();
+        *client = std::sync::Arc::new(crate::CodexClient::new(client.options.clone()));
+    } else {
+        state.close_streams(|workspace| employee.authorize(workspace).is_ok());
+    }
+    Ok(json!({"employee":employee,"taskRoot":client.state_dir().join("worktrees")}))
 }

@@ -5,6 +5,7 @@ mod history;
 mod invoke;
 mod invoke_dispatch;
 mod thread_state;
+mod worktrees;
 use app_server::CodexClient;
 use invoke_dispatch::invoke_http;
 mod baijimu_cli;
@@ -50,9 +51,12 @@ struct ServerOptions {
     daemon: bool,
 }
 struct AppState {
-    client: CodexClient,
+    // Snapshot the client at admission. Emergency stop retires the entire
+    // generation so a slow request can never respawn the stopped process.
+    runtime_operation: RwLock<Arc<CodexClient>>,
+    streams: Mutex<Vec<(u64, std::sync::Weak<TcpStream>)>>,
     management_operation: Mutex<()>,
-    runtime_operation: RwLock<()>,
+
     management_token: String,
 }
 #[derive(Clone, Debug)]
@@ -88,6 +92,30 @@ impl HttpError {
         }
     }
 }
+impl AppState {
+    fn client(&self) -> Result<Arc<CodexClient>, HttpError> {
+        self.runtime_operation
+            .read()
+            .map(|v| v.clone())
+            .map_err(|_| HttpError::internal("员工配置锁异常"))
+    }
+
+    fn close_streams(&self, keep: impl Fn(u64) -> bool) {
+        self.streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(workspace, weak)| {
+                let Some(stream) = weak.upgrade() else {
+                    return false;
+                };
+                if keep(*workspace) {
+                    return true;
+                }
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                false
+            });
+    }
+}
 fn main() {
     if let Err(e) = cli::run(env::args().skip(1).collect()) {
         eprintln!("{e}");
@@ -107,9 +135,9 @@ fn start_server(options: ServerOptions) -> Result<(), String> {
     let management_token = load_or_create_management_token()?;
     fs::write(pid_path(), format!("{}\n", std::process::id())).map_err(|e| e.to_string())?;
     let state = Arc::new(AppState {
-        client: CodexClient::new(options),
+        streams: Mutex::new(Vec::new()),
         management_operation: Mutex::new(()),
-        runtime_operation: RwLock::new(()),
+        runtime_operation: RwLock::new(Arc::new(CodexClient::new(options))),
         management_token,
     });
     for stream in listener.incoming() {
@@ -161,10 +189,28 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) -> Result<(), 
                     json!({}),
                 )
             })
-            .and_then(|_| notification_stream::parse_cursor(request.last_event_id.as_deref()))
-            .map(|after| state.client.subscribe_notifications(after.as_ref()));
+            .and_then(|workspace| {
+                let client = state
+                    .runtime_operation
+                    .read()
+                    .map_err(|_| HttpError::internal("员工配置锁异常"))?;
+                employee::require(client.state_dir())?.authorize(workspace)?;
+                let after = notification_stream::parse_cursor(request.last_event_id.as_deref())?;
+                let handle = Arc::new(
+                    stream
+                        .try_clone()
+                        .map_err(|e| HttpError::internal(e.to_string()))?,
+                );
+                let mut streams = state
+                    .streams
+                    .lock()
+                    .map_err(|_| HttpError::internal("订阅锁异常"))?;
+                streams.retain(|(_, weak)| weak.strong_count() > 0);
+                streams.push((workspace, Arc::downgrade(&handle)));
+                Ok((handle, client.subscribe_notifications(after.as_ref())))
+            });
         return match subscription {
-            Ok(subscription) => notification_stream::serve(&mut stream, subscription),
+            Ok((_handle, subscription)) => notification_stream::serve(&mut stream, subscription),
             Err(e) => write_json(
                 &mut stream,
                 e.status,

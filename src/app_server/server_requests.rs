@@ -225,6 +225,18 @@ mod tests {
             &events,
         );
         assert!(session.server_requests.lock().unwrap().is_empty());
+        session.dispatch_value(
+            json!({"method":"account/updated","params":{"email":"private-fixture"}}),
+            &events,
+        );
+        session.dispatch_value(
+            json!({"id":999,"result":{"authUrl":"private-fixture"}}),
+            &events,
+        );
+        assert!(!events
+            .recent(&json!({}))
+            .to_string()
+            .contains("private-fixture"));
     }
 
     #[test]
