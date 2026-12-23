@@ -46,50 +46,8 @@ pub(crate) fn run(args: Vec<String>) -> Result<(), String> {
             println!("{}", json!({"ok": true, "stopped": true, "pid": pid}));
             Ok(())
         }
-        "checkout-project" => {
-            let request = project_checkout::CheckoutRequest {
-                workspace_id: required_u64_arg(&parsed, "workspaceId")?,
-                project_id: required_u64_arg(&parsed, "projectId")?,
-                branch: string_arg(&parsed, "branch"),
-            };
-            println!(
-                "{}",
-                serde_json::to_string_pretty(
-                    &project_checkout::prepare(request).map_err(|error| error.to_string())?
-                )
-                .map_err(|error| error.to_string())?
-            );
-            Ok(())
-        }
         other => Err(format!("unknown command: {other}")),
     }
-}
-
-fn string_arg(parsed: &ParsedArgs, key: &str) -> Option<String> {
-    parsed
-        .values
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-}
-
-fn required_u64_arg(parsed: &ParsedArgs, key: &str) -> Result<u64, String> {
-    string_arg(parsed, key)
-        .ok_or_else(|| format!("--{} is required", to_kebab_case(key)))?
-        .parse::<u64>()
-        .map_err(|_| format!("--{} must be a positive integer", to_kebab_case(key)))
-        .and_then(|value| {
-            if value == 0 {
-                Err(format!(
-                    "--{} must be greater than zero",
-                    to_kebab_case(key)
-                ))
-            } else {
-                Ok(value)
-            }
-        })
 }
 
 #[derive(Default)]

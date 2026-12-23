@@ -12,7 +12,7 @@ pub(crate) fn account(
     }
     Some((|| {
         let client = state.client()?;
-        crate::employee::require(client.state_dir())?.binding()?;
+        crate::employee::require(client.state_dir())?;
         let result = client.request("account/read", json!({"refreshToken":false}), None)?;
         Ok(
             json!({"account":result["account"].as_object().map(|a|json!({"email":a.get("email"),"type":a.get("type"),"planType":a.get("planType")}))}),
@@ -35,20 +35,6 @@ pub(crate) fn route(
     match (method, path) {
         ("GET", "/management/v1/setup/state") | ("POST", "/management/v1/setup/ensure-ready") => {
             Ok(state.client()?.status())
-        }
-        ("POST", "/management/v1/projects/checkout") => {
-            crate::employee::require(state.client()?.state_dir())?.binding()?;
-            let _lock = state
-                .management_operation
-                .lock()
-                .map_err(|_| HttpError::internal("project lock poisoned"))?;
-            let request = serde_json::from_value(body)
-                .map_err(|e| HttpError::new(400, format!("项目检出请求无效：{e}")))?;
-            serde_json::to_value(
-                crate::project_checkout::prepare(request)
-                    .map_err(|e| HttpError::internal(e.to_string()))?,
-            )
-            .map_err(|e| HttpError::internal(e.to_string()))
         }
         _ => Err(HttpError::coded(
             404,

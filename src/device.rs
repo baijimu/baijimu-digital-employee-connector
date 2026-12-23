@@ -84,3 +84,57 @@ pub(crate) fn fingerprint() -> Result<&'static str, HttpError> {
     }
     Ok(ID.get_or_init(|| format!("{:x}", hash.finalize())))
 }
+
+// Derive cwd independently from CODEX_HOME (which contains credentials).
+pub(crate) fn user_home() -> Result<String, HttpError> {
+    let home = crate::home_dir();
+    let invalid = || HttpError::new(409, "当前系统用户主目录无效或不可访问");
+    if !home.is_absolute() || !home.is_dir() {
+        return Err(invalid());
+    }
+    let canonical = home.canonicalize().map_err(|_| invalid())?;
+    if canonical.parent().is_none() {
+        return Err(invalid());
+    }
+    let text = canonical.to_str().ok_or_else(invalid)?;
+    let text = protocol_path(text);
+    if text.len() > 1024 || text.trim() != text || text.chars().any(char::is_control) {
+        return Err(invalid());
+    }
+    Ok(text.into())
+}
+
+// Codex and Windows canonicalize may disagree on the verbatim drive prefix.
+// Do not resolve arbitrary input, follow links or fold path components.
+pub(crate) fn protocol_path(text: &str) -> &str {
+    #[cfg(windows)]
+    if let Some(drive) = text.strip_prefix(r"\\?\") {
+        if drive
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+            && drive.as_bytes().get(1..3) == Some(b":\\")
+        {
+            return drive;
+        }
+    }
+    text
+}
+
+pub(crate) fn same_directory(actual: Option<&str>, expected: &str) -> bool {
+    actual.map(protocol_path) == Some(protocol_path(expected))
+}
+
+#[test]
+fn compare_directory_spellings() {
+    let drive = r"C:\Users\fixture";
+    let verbatim = r"\\?\C:\Users\fixture";
+    assert_eq!(same_directory(Some(verbatim), drive), cfg!(windows));
+    assert_eq!(same_directory(Some(drive), verbatim), cfg!(windows));
+    assert!(!same_directory(Some(r"\\?\C:\Users\other"), drive));
+    assert!(!same_directory(
+        Some(r"\\?\C:\Users\fixture\..\other"),
+        drive
+    ));
+    assert!(!same_directory(None, drive));
+}

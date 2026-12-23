@@ -314,16 +314,3 @@ pub(crate) fn terminate_process(pid: u32) -> Result<(), String> {
     }
     Ok(())
 }
-
-pub(crate) fn to_kebab_case(value: &str) -> String {
-    let mut out = String::new();
-    for character in value.chars() {
-        if character.is_ascii_uppercase() {
-            out.push('-');
-            out.push(character.to_ascii_lowercase());
-        } else {
-            out.push(character);
-        }
-    }
-    out
-}

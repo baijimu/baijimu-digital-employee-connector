@@ -1,8 +1,8 @@
-//! Local task assignment binds a Codex thread to a registered Git worktree.
-//! No remote request can select a path, ref, executable or checkout option.
+//! Session ownership and directory pinning. Git worktrees are only resolved
+//! for existing v5 sessions. New sessions use the device user's home.
 use crate::{
     child_process::{git_environment, private_dir},
-    employee::Employee,
+    employee::Access,
     CodexClient, HttpError,
 };
 use serde_json::{json, Value};
@@ -19,7 +19,7 @@ fn io(e: std::io::Error) -> HttpError {
 fn conflict() -> HttpError {
     HttpError::new(
         409,
-        "会话不属于当前工作区和本机协作目录，或工作树已失效。请检查原工作树或新建会话。",
+        "会话归属或原始执行目录无法确认，请检查当前设备及工作区。",
     )
 }
 fn git(root: &Path, source: &Path) -> Result<Command, HttpError> {
@@ -103,16 +103,10 @@ struct Assignment {
 
 pub(crate) struct Scope<'a> {
     pub root: &'a Path,
-    pub employee: &'a Employee,
+    pub employee: &'a Access,
     pub workspace: u64,
 }
 impl Scope<'_> {
-    pub fn source(&self) -> Result<&str, HttpError> {
-        self.employee
-            .working_directory
-            .as_deref()
-            .ok_or_else(conflict)
-    }
     pub fn owns(&self, id: &str) -> bool {
         self.assignment(id).is_ok()
     }
@@ -123,13 +117,13 @@ impl Scope<'_> {
         }
         Ok(entry)
     }
-    fn assign(&self, id: &str, tree: Option<String>) -> Result<(), HttpError> {
+    fn assign(&self, id: &str, home: &str) -> Result<(), HttpError> {
         use std::io::Write;
         let record = Assignment {
-            binding: self.employee.binding()?.into(),
+            binding: self.employee.session_namespace.clone(),
             workspace: self.workspace,
-            source: self.source()?.into(),
-            tree,
+            source: home.into(),
+            tree: None,
         };
         let data = serde_json::to_vec(&record).map_err(|_| conflict())?;
         private_dir(self.root, "owned-sessions").map_err(io)?;
@@ -144,10 +138,27 @@ impl Scope<'_> {
     }
 }
 impl Assignment {
-    fn matches(&self, e: &Employee) -> bool {
-        e.binding().ok() == Some(self.binding.as_str())
-            && e.working_directory.as_ref() == Some(&self.source)
-            && e.git_worktree == self.tree.is_some()
+    fn directory(&self, root: &Path) -> Result<PathBuf, HttpError> {
+        let path = Path::new(&self.source);
+        if !path.is_absolute() || !path.is_dir() {
+            return Err(conflict());
+        }
+        if let Some(name) = &self.tree {
+            let parent = folder(root, &self.source, self.workspace)?;
+            let task = parent.join(name);
+            validate_tree(root, &self.source, &parent, &task)?;
+            return Ok(task);
+        }
+        let canonical = path.canonicalize().map_err(|_| conflict())?;
+        let matches = crate::device::same_directory(canonical.to_str(), &self.source);
+        if !matches {
+            return Err(conflict());
+        }
+        Ok(path.to_owned())
+    }
+
+    fn matches(&self, e: &Access) -> bool {
+        self.binding == e.session_namespace && Path::new(&self.source).is_absolute()
     }
 }
 fn record_path(root: &Path, id: &str) -> PathBuf {
@@ -181,9 +192,10 @@ pub(crate) fn event_workspace(root: &Path, id: &str) -> Option<u64> {
 pub(crate) fn invoke(
     path: &str,
     mut body: Value,
-    employee: &Employee,
+    employee: &Access,
     workspace: u64,
     client: &CodexClient,
+    home: &str,
 ) -> Result<Value, HttpError> {
     let root = client.state_dir();
     let scope = Scope {
@@ -206,7 +218,6 @@ pub(crate) fn invoke(
                 "/invoke/status"
                     | "/invoke/listThreads"
                     | "/invoke/listSessions"
-                    | "/invoke/listProjects"
                     | "/invoke/searchThreads"
                     | "/invoke/listApps"
                     | "/invoke/recentEvents"
@@ -222,64 +233,67 @@ pub(crate) fn invoke(
         && !turn
         && !matches!(path, "/invoke/steerTurn" | "/invoke/respondToRequest")
     {
-        return crate::invoke::handle_invoke(path, &body, client, &scope);
-    }
-    let source = scope.source()?;
-    if Path::new(source).canonicalize().map_err(io)? != Path::new(source) {
-        return Err(conflict());
-    }
-    let mut tree = None;
-    let task = if employee.git_worktree {
-        let parent = folder(root, source, workspace)?;
-        let name = if start {
-            format!("{:032x}", rand::random::<u128>())
-        } else {
-            record.and_then(|r| r.tree).ok_or_else(conflict)?
-        };
-        let target = parent.join(&name);
-        if start {
-            let out = git(root, Path::new(source))?
-                .args(["worktree", "add", "--detach"])
-                .arg(&target)
-                .arg("HEAD")
-                .output()
-                .map_err(io)?;
-            if !out.status.success() {
-                return Err(HttpError::new(
-                    409,
-                    "创建独立工作树失败，请检查 Git、文件权限和剩余空间",
-                ));
+        let mut reply = crate::invoke::handle_invoke(path, &body, client, &scope)?;
+        if path == "/invoke/readThread" {
+            if let Some(original) = record.as_ref().filter(|r| r.tree.is_none()) {
+                let cwd = &mut reply["result"]["thread"]["cwd"];
+                if crate::device::same_directory(cwd.as_str(), &original.source) {
+                    *cwd = json!(original.source);
+                }
             }
         }
-        validate_tree(root, source, &parent, &target)?;
-        tree = Some(name);
-        target
-    } else {
-        PathBuf::from(source)
-    };
-    if start || turn {
-        body["cwd"] = json!(task);
+        return Ok(reply);
     }
-    if resume {
-        body["params"]["cwd"] = json!(task);
+    let task = if let Some(record) = record.as_ref() {
+        record.directory(root)?
+    } else {
+        PathBuf::from(home)
+    };
+    if start || turn || resume {
+        let expected = task.to_str().ok_or_else(conflict)?;
+        for supplied in [body.get("cwd"), body.pointer("/params/cwd")]
+            .into_iter()
+            .flatten()
+        {
+            // Earlier worktree clients carried the repository root as their
+            // session hint. Never use that hint to choose the actual path.
+            if !crate::device::same_directory(supplied.as_str(), expected)
+                && !record.as_ref().is_some_and(|r| {
+                    r.tree.is_some() && crate::device::same_directory(supplied.as_str(), &r.source)
+                })
+            {
+                return Err(conflict());
+            }
+        }
+        if resume {
+            if !body["params"].is_object() {
+                body["params"] = json!({});
+            }
+            body["params"]["cwd"] = json!(task);
+        } else {
+            body["cwd"] = json!(task);
+        }
     }
     let starting = start.then(|| client.begin_thread());
-    let result = crate::invoke::handle_invoke(path, &body, client, &scope)?;
+    let mut result = crate::invoke::handle_invoke(path, &body, client, &scope)?;
     if start || resume {
         let thread = &result["result"]["thread"];
         let returned = thread["id"]
             .as_str()
             .filter(|id| !id.is_empty())
             .ok_or_else(conflict)?;
-        if thread["cwd"].as_str().map(Path::new) != Some(task.as_path())
-            || (resume && id.as_deref() != Some(returned))
+        if !crate::device::same_directory(
+            thread["cwd"].as_str(),
+            task.to_str().ok_or_else(conflict)?,
+        ) || (resume && id.as_deref() != Some(returned))
         {
             client.shutdown();
             return Err(conflict());
         }
         if let Some(starting) = starting {
-            starting.commit(returned, workspace, || scope.assign(returned, tree))?;
+            starting.commit(returned, workspace, || scope.assign(returned, home))?;
         }
+        result["result"]["thread"]["cwd"] = json!(task);
     }
     Ok(result)
 }
@@ -288,32 +302,31 @@ pub(crate) fn invoke(
 mod tests {
     use super::*;
     #[test]
-    fn scope_follows_binding_workspace_and_directory() {
-        let dir = std::env::temp_dir().join(format!("task-{:016x}", rand::random::<u64>()));
-        let mut employee = Employee::registered("test".into(), "".into(), true).unwrap();
-        employee.working_directory = Some(dir.to_string_lossy().into_owned());
+    fn original_directory_and_owner_survive_upgrade() {
+        let dir = std::env::temp_dir().join(crate::random_event_id());
         fs::create_dir(&dir).unwrap();
-        crate::employee::save(&dir, &employee).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let access = crate::employee::confirm(&dir).unwrap();
+        crate::employee::save(&dir, &access).unwrap();
         let mut scope = Scope {
             root: &dir,
-            employee: &employee,
+            employee: &access,
             workspace: 1,
         };
         let id = "../untrusted-thread";
+        let old = dir.join("original");
+        fs::create_dir(&old).unwrap();
         assert!(!scope.owns(id));
-        scope.assign(id, None).unwrap();
-        assert!(scope.owns(id));
-        assert!(scope.assign(id, None).is_err());
+        scope.assign(id, old.to_str().unwrap()).unwrap();
+        assert!(scope.assign(id, old.to_str().unwrap()).is_err());
+        assert_eq!(scope.assignment(id).unwrap().directory(&dir).unwrap(), old);
         assert_eq!(event_workspace(&dir, id), Some(1));
         scope.workspace = 2;
         assert!(!scope.owns(id));
         scope.workspace = 1;
-        let mut other = employee.clone();
-        other.working_directory = None;
-        scope.employee = &other;
-        assert!(!scope.owns(id));
-        let mut other = Employee::registered("test".into(), "".into(), true).unwrap();
-        other.working_directory = employee.working_directory.clone();
+        fs::remove_dir(&old).unwrap();
+        assert!(scope.assignment(id).unwrap().directory(&dir).is_err());
+        let other = crate::employee::confirm(&dir).unwrap();
         scope.employee = &other;
         assert!(!scope.owns(id));
         assert!(record_path(&dir, id).starts_with(dir.join("owned-sessions")));

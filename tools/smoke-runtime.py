@@ -1,7 +1,6 @@
 """Run real codex app-server against a temporary device and local Responses fixture."""
 
 import argparse
-import concurrent.futures
 import json
 import os
 from pathlib import Path
@@ -81,11 +80,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--connector", required=True)
     parser.add_argument("--codex", required=True)
+    parser.add_argument(
+        "--previous", help="Optional released 5.0.0 executable for upgrade testing"
+    )
     args = parser.parse_args()
     binary = str(Path(args.connector).resolve(strict=True))
     codex = str(Path(args.codex).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix="employee-smoke-") as temporary:
-        root = Path(temporary)
+        root = Path(temporary).resolve()
         state = root / "state"
         cwd = root / "project"
         cwd.mkdir()
@@ -153,32 +155,6 @@ def main():
         legacy = state / "runtime/codex"
         legacy.mkdir(parents=True)
         (legacy / "auth.json").write_text("legacy unchanged")
-        (state / "employee.json").write_text(
-            json.dumps(
-                dict(
-                    schemaVersion="1.0.0",
-                    name="Fixture employee",
-                    description="Test",
-                    enabled=True,
-                    workingDirectory=str(cwd),
-                    authorizedWorkspaceIds=[1],
-                )
-            )
-        )
-        cli_fixture = root / "baijimu-fixture"
-        cli_fixture.write_text(
-            """#!/usr/bin/env python3
-import json,sys,pathlib
-if sys.argv[1:4]==["workspace","project","checkout"]:
-    pathlib.Path(sys.argv[sys.argv.index("--directory")+1]).mkdir()
-    print(json.dumps(dict(branch="test",remoteUrl="https://fixture.invalid/repo")))
-else:
-    assert sys.argv[1:3]==["workspace","list"]
-    print(json.dumps({"errorCode":"0","data":{"list":[{"id":1,"name":"Fixture workspace"},{"id":2,"name":"Second"}],"totalPages":1}}))
-"""
-        )
-        cli_fixture.chmod(0o700)
-        environment["DIGITAL_EMPLOYEE_CONNECTOR_BAIJIMU_BINARY"] = str(cli_fixture)
         token = None
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -199,96 +175,143 @@ else:
             except urllib.error.HTTPError as error:
                 return error.code, json.load(error)
 
-        with (root / "connector.log").open("wb") as log:
+        def launch(program, log):
+            nonlocal token
             process = subprocess.Popen(
-                [binary, "start", "--port", str(port)],
+                [program, "start", "--port", str(port)],
                 env=environment,
                 stdout=log,
                 stderr=log,
                 stdin=subprocess.DEVNULL,
             )
-            child_pid = None
             try:
                 deadline = time.monotonic() + 10
-                while True:
-                    if process.poll() is not None:
-                        raise RuntimeError("Connector exited during startup")
+                while process.poll() is None and time.monotonic() < deadline:
                     try:
                         status, health = request("/healthz")
-                        if status == 200:
-                            break
+                        if (
+                            status == 200
+                            and health["status"]["connector"]["pid"] == process.pid
+                        ):
+                            token = (state / "management-token").read_text().strip()
+                            return process
                     except (OSError, urllib.error.URLError):
                         pass
-                    if time.monotonic() > deadline:
-                        raise RuntimeError("Connector startup timeout")
                     time.sleep(0.1)
-                assert health["status"]["connector"]["pid"] == process.pid
-                token = (state / "management-token").read_text().strip()
+                raise RuntimeError("Connector startup failed")
+            except BaseException:
+                process.terminate()
+                process.wait(timeout=10)
+                raise
+
+        def wait_turn(thread, turn):
+            for _ in range(180):
+                events = request("/invoke/recentEvents", {})[1]["data"]["events"]
+                if any(
+                    e["method"] == "turn/completed"
+                    and e["params"]["threadId"] == thread
+                    and e["params"]["turn"]["id"] == turn
+                    for e in events
+                ):
+                    return
+                time.sleep(0.1)
+            raise RuntimeError("turn did not complete")
+
+        with (root / "connector.log").open("wb") as log:
+            old_threads = []
+            if args.previous:
+                program = str(Path(args.previous).resolve(strict=True))
+                assert (
+                    subprocess.check_output(
+                        [program, "--version"], env=environment, text=True
+                    ).strip()
+                    == "5.0.0"
+                )
+                fixture = root / "baijimu-fixture"
+                fixture.write_text(
+                    '#!/usr/bin/env python3\nimport json\nprint(json.dumps({"errorCode":"0","data":{"list":[{"id":1,"name":"Fixture"}],"totalPages":1}}))\n'
+                )
+                fixture.chmod(0o700)
+                environment["DIGITAL_EMPLOYEE_CONNECTOR_BAIJIMU_BINARY"] = str(fixture)
+                previous = launch(program, log)
+                try:
+                    identity = dict(name="Fixture", description="", enabled=True)
+                    assert (
+                        request(
+                            "/management/employee/bind",
+                            {**identity, "confirmDevice": True},
+                        )[0]
+                        == 200
+                    )
+                    assert (
+                        request(
+                            "/management/employee/authorize",
+                            {"authorizedWorkspaceIds": [1]},
+                        )[0]
+                        == 200
+                    )
+                    for tree in (False, True):
+                        assert (
+                            request(
+                                "/management/employee/configure",
+                                dict(workingDirectory=str(cwd), gitWorktree=tree),
+                            )[0]
+                            == 200
+                        )
+                        assert (
+                            request("/management/employee/update", identity)[0] == 200
+                        )
+                        status, result = request("/invoke/startThread", {})
+                        assert status == 200, result
+                        thread = result["data"]["result"]["thread"]
+                        old_threads.append(thread)
+                        api.steering = True
+                        api.allow.set()
+                        status, result = request(
+                            "/invoke/startTurn",
+                            dict(threadId=thread["id"], input="fixture"),
+                        )
+                        assert status == 200, result
+                        wait_turn(thread["id"], result["data"]["result"]["turn"]["id"])
+                        api.steering = False
+                        assert request("/management/employee/stop", {})[0] == 200
+                    assert old_threads[0]["cwd"] == str(cwd) and old_threads[1][
+                        "cwd"
+                    ] != str(cwd)
+                finally:
+                    previous.terminate()
+                    previous.wait(timeout=10)
+                del environment["DIGITAL_EMPLOYEE_CONNECTOR_BAIJIMU_BINARY"]
+                fixture.unlink()
+            process = launch(binary, log)
+            child_pid = None
+            try:
                 assert request("/invoke/status", {}, authorized=False)[0] == 401
                 assert request("/invoke/status", {}, workspace=False)[0] == 400
                 assert request("/invoke/status", {})[0] == 403
-                previous = request("/management/employee")[1]["data"]
-                assert (
-                    not previous["deviceBound"]
-                    and not previous["employee"]["authorizedWorkspaceIds"]
+                initial = request("/management/employee")[1]["data"]
+                assert not initial["confirmed"] and initial["workingDirectory"] == str(
+                    home
                 )
                 assert request("/management/account/read")[0] == 403
+                assert request("/management/employee/resume", {})[0] == 403
+                assert request("/management/employee/enable", {})[0] == 400
+                for action in ("bind", "update", "configure", "authorize"):
+                    assert request("/management/employee/" + action, {})[0] == 404
+                assert request("/management/v1/projects/checkout", {})[0] == 404
+                status, enabled = request(
+                    "/management/employee/enable", {"confirmDevice": True}
+                )
+                assert status == 200 and enabled["data"]["enabled"], enabled
                 assert (
-                    request(
-                        "/management/employee/authorize",
-                        {"authorizedWorkspaceIds": [1]},
-                    )[0]
-                    == 403
+                    request("/management/employee/enable", {"confirmDevice": True})[0]
+                    == 409
                 )
-                identity = {
-                    "name": "Fixture employee",
-                    "description": "Test",
-                    "enabled": True,
-                }
-                assert request("/management/employee/bind", identity)[0] == 400
-                bind = {**identity, "confirmDevice": True}
-                status, confirmed = request("/management/employee/bind", bind)
-                assert status == 200 and confirmed["data"]["deviceBound"], confirmed
-                assert confirmed["data"]["employee"]["workingDirectory"] == str(cwd)
-                assert request("/management/employee/bind", bind)[0] == 409
-                assert request("/invoke/status", {})[0] == 403
-                for action in ("login", "logout"):
-                    assert request("/management/account/" + action, {})[0] == 404
-                assert (legacy / "auth.json").read_text() == "legacy unchanged"
-                status, checkout = request(
-                    "/management/v1/projects/checkout",
-                    {"workspaceId": 1, "projectId": 1},
-                )
-                assert status == 200 and checkout["data"]["branch"] == "test", checkout
-                status, account = request("/management/account/read")
-                assert status == 200, account
-                assert account["data"]["account"] is None, (
-                    "Fresh employee inherited a login"
-                )
-                assert (
-                    request(
-                        "/management/employee/configure",
-                        {"workingDirectory": str(cwd), "model": "not-local"},
-                    )[0]
-                    == 400
-                )
-                assert (
-                    request(
-                        "/management/employee/configure", {"workingDirectory": str(cwd)}
-                    )[0]
-                    == 200
-                )
-                assert request("/invoke/employeeProfile", {})[0] == 403
-                assert (
-                    request(
-                        "/management/employee/authorize",
-                        {"authorizedWorkspaceIds": [1]},
-                    )[0]
-                    == 200
-                )
+                assert request("/management/account/read")[0] == 200
                 assert request("/invoke/employeeProfile", {})[1]["data"][
                     "workingDirectory"
-                ] == str(cwd)
+                ] == str(home)
+                assert request("/invoke/listProjects", {})[0] == 404
                 assert (
                     request("/invoke/request", {"method": "account/logout"})[0] == 404
                 )
@@ -299,6 +322,49 @@ else:
                     )[0]
                     == 400
                 )
+                assert request(
+                    "/invoke/prepareProject",
+                    dict(type="LOCAL_DIRECTORY", directory=str(home)),
+                )[1]["data"] == dict(directory=str(home), projectId=None)
+                assert (
+                    request(
+                        "/invoke/prepareProject",
+                        dict(type="LOCAL_DIRECTORY", directory=str(cwd)),
+                    )[0]
+                    == 403
+                )
+                assert (
+                    request("/invoke/startThread", {"params": {"cwd": str(cwd)}})[0]
+                    == 409
+                )
+                assert request("/invoke/startThread", {"cwd": str(device)})[0] == 409
+                assert (legacy / "auth.json").read_text() == "legacy unchanged"
+                for thread in old_threads:
+                    tid = thread["id"]
+                    assert (
+                        request(
+                            "/invoke/resumeThread",
+                            {"threadId": tid, "params": {"cwd": str(home)}},
+                        )[0]
+                        == 409
+                    )
+                    status, out = request(
+                        "/invoke/resumeThread",
+                        {"threadId": tid, "params": {"cwd": thread["cwd"]}},
+                    )
+                    assert (
+                        status == 200
+                        and out["data"]["result"]["thread"]["cwd"] == thread["cwd"]
+                    ), out
+                    assert (
+                        request(
+                            "/invoke/startTurn",
+                            {"threadId": tid, "cwd": str(home), "input": "wrong"},
+                        )[0]
+                        == 409
+                    )
+                if old_threads:
+                    print("PASS v5 upgrade, both original directories restored")
                 status, runtime = request("/invoke/status", {})
                 app = runtime["data"]["appServer"]
                 child_pid = app["pid"]
@@ -314,13 +380,16 @@ else:
                 platform_model = created["data"]["result"]["model"]
                 status, configured = request(
                     "/invoke/startThread",
-                    {"params": {"cwd": str(cwd), "model": platform_model}},
+                    {"params": {"cwd": str(home), "model": platform_model}},
                 )
                 assert (
                     status == 200
                     and configured["data"]["result"]["model"] == platform_model
                 ), configured
-                assert "model" not in json.loads((state / "employee.json").read_text())
+                assert created["data"]["result"]["thread"]["cwd"] == str(home)
+                assert "model" not in json.loads(
+                    (state / "device-access.json").read_text()
+                )
                 task = created["data"]["result"]["thread"]["id"]
                 deadline = time.monotonic() + 4
                 while time.monotonic() < deadline:
@@ -396,13 +465,8 @@ else:
 
                 check_nested_steer(task)
                 check_active_steer(task)
-                assert (
-                    request(
-                        "/management/employee/authorize",
-                        {"authorizedWorkspaceIds": [1, 2]},
-                    )[0]
-                    == 200
-                )
+                for thread in old_threads:
+                    check_active_steer(thread["id"])
                 for method, params in [
                     ("readThread", {"params": {"threadId": task}}),
                     ("listThreadTurns", {"threadId": task}),
@@ -420,7 +484,6 @@ else:
                     "listThreads",
                     "listSessions",
                     "recentEvents",
-                    "listProjects",
                 ]:
                     status, out = request("/invoke/" + method, {}, workspace=2)
                     assert (
@@ -442,165 +505,55 @@ else:
                     return opener.open(req, timeout=4)
 
                 stream = subscribe()
-                assert (
-                    request(
-                        "/management/employee/authorize", {"authorizedWorkspaceIds": []}
-                    )[0]
-                    == 200
-                )
+                assert request("/management/employee/pause", {})[0] == 200
                 assert not stream.read()
-                try:
-                    subscribe()
-                    raise AssertionError("revoked SSE was accepted")
-                except urllib.error.HTTPError as error:
-                    assert error.code == 403
-                assert request("/invoke/readThread", {"threadId": task})[0] == 403
-                assert (
-                    json.loads((state / "employee.json").read_text())[
-                        "authorizedWorkspaceIds"
-                    ]
-                    == []
+                assert request("/invoke/startThread", {})[0] == 403
+                assert request("/management/employee/resume", {})[0] == 200
+                status, reply = request(
+                    "/invoke/startTurn", dict(threadId=task, input="fixture")
                 )
-                isolated = {"workingDirectory": str(cwd), "gitWorktree": True}
-                assert request("/management/employee/configure", isolated)[0] == 409
-                assert request("/management/employee/stop", {})[0] == 200
+                assert status == 200, reply
+                wait_turn(task, reply["data"]["result"]["turn"]["id"])
+                assert (home / "marker").read_text() == "ok" and not (
+                    device / "marker"
+                ).exists()
+                assert (
+                    not (cwd / "marker").exists()
+                    and (cwd / "file").read_text() == "employee draft"
+                )
+                print("PASS real command in user home with filtered host variables")
+                moved = root / "unavailable-home"
+                home.rename(moved)
+                try:
+                    code, stopped = request("/management/employee/stop", {})
+                    assert (
+                        code == 200
+                        and not stopped["data"]["enabled"]
+                        and stopped["data"]["homeError"]
+                    ), stopped
+                    assert request("/management/employee/resume", {})[0] == 409
+                    assert not request("/management/employee")[1]["data"]["enabled"]
+                finally:
+                    moved.rename(home)
+                print("PASS emergency stop while user home unavailable")
                 if os.name == "posix":
                     try:
                         os.kill(child_pid, 0)
                     except ProcessLookupError:
                         pass
                     else:
-                        raise AssertionError("private Codex survived emergency stop")
-                assert not request("/management/v1/setup/state")[1]["data"][
-                    "appServer"
-                ]["running"]
-                assert request("/management/employee/configure", isolated)[0] == 200
-                assert (
-                    request(
-                        "/management/employee/authorize",
-                        {"authorizedWorkspaceIds": [1]},
-                    )[0]
-                    == 200
-                )
-                assert request("/invoke/startThread", {})[0] == 403
-                assert (
-                    request(
-                        "/management/employee/update",
-                        {
-                            "name": "Fixture employee",
-                            "description": "Test",
-                            "enabled": True,
-                        },
-                    )[0]
-                    == 200
-                )
-                with concurrent.futures.ThreadPoolExecutor(2) as pool:
-                    works = list(
-                        pool.map(
-                            lambda _: request("/invoke/startThread", {"cwd": str(cwd)}),
-                            range(2),
-                        )
-                    )
-                for code, data in works:
-                    assert code == 200, data
-                threads = [x[1]["data"]["result"]["thread"] for x in works]
-                dirs = [Path(t["cwd"]) for t in threads]
-                assert dirs[0] != dirs[1] and all(
-                    d.is_relative_to((state / "worktrees").resolve()) for d in dirs
-                )
-                assert all((d / "file").read_text() == "committed" for d in dirs)
-                check_nested_steer(threads[1]["id"])
-                check_active_steer(threads[1]["id"])
-                assert (
-                    request(
-                        "/invoke/steerTurn",
-                        {
-                            "params": {"threadId": task, "turnId": "inactive"},
-                            "input": "fixture",
-                        },
-                    )[0]
-                    == 409
-                )
-                print("PASS: nested steering in both modes, unrelated thread denied")
-
-                status, reply = request(
-                    "/invoke/startTurn",
-                    {"threadId": threads[0]["id"], "input": "fixture"},
-                )
-                assert status == 200, reply
-                deadline = time.monotonic() + 12
-                while time.monotonic() < deadline and api.count < 2:
-                    time.sleep(0.1)
-                if not (dirs[0] / "marker").exists():
-                    print("mock requests", api.count)
-                    events = request("/invoke/recentEvents", {})[1]["data"]["events"]
-                    print([ev["method"] for ev in events][-20:])
-                    for ev in events:
-                        if ev["method"] in [
-                            "error",
-                            "turn/completed",
-                            "item/completed",
-                        ]:
-                            print(str(ev["params"])[:460])
-                assert (dirs[0] / "marker").read_text() == "ok"
-                assert (
-                    not (dirs[1] / "marker").exists() and not (cwd / "marker").exists()
-                )
-                print(
-                    "PASS device environment, host variables filtered, real codex command with local response fixture"
-                )
-                time.sleep(0.45)
-                (dirs[0] / "file").write_text("task edit")
-                assert (dirs[1] / "file").read_text() == "committed" and (
-                    cwd / "file"
-                ).read_text() == "employee draft"
-                assert (
-                    request(
-                        "/invoke/steerTurn",
-                        {"threadId": task, "input": "must be rejected"},
-                    )[0]
-                    == 409
-                )
-                assert (
-                    request(
-                        "/invoke/steerTurn",
-                        {"threadId": threads[0]["id"], "input": "invalid"},
-                    )[0]
-                    == 400
-                )
-                assert request("/invoke/startThread", {"cwd": str(dirs[0])})[0] == 409
-                assert request("/management/employee/stop", {})[0] == 200
-                assert (
-                    request(
-                        "/management/employee/update",
-                        {
-                            "name": "Fixture employee",
-                            "description": "Test",
-                            "enabled": True,
-                        },
-                    )[0]
-                    == 200
-                )
-                assert (
-                    request(
-                        "/invoke/steerTurn",
-                        {"threadId": threads[0]["id"], "input": "invalid"},
-                    )[0]
-                    == 400
-                )
-                status, reply = request(
-                    "/invoke/resumeThread", {"threadId": threads[0]["id"]}
-                )
-                assert status == 200, (status, str(reply)[:520])
-                assert reply["data"]["result"]["thread"]["cwd"] == str(dirs[0])
-                print("PASS resume after restart in same task worktree")
+                        raise AssertionError("Codex process survived stop")
+                process.terminate()
+                process.wait(timeout=10)
+                process = launch(binary, log)
+                assert request("/invoke/status", {})[0] == 403
+                assert request("/management/employee/resume", {})[0] == 200
+                status, reply = request("/invoke/resumeThread", {"threadId": task})
+                assert status == 200 and reply["data"]["result"]["thread"][
+                    "cwd"
+                ] == str(home), reply
                 child_pid = request("/invoke/status", {})[1]["data"]["appServer"]["pid"]
-                print(
-                    "PASS: stop, SSE revocation, concurrent Git worktrees, original draft, old thread rejection"
-                )
-                print(
-                    "PASS: registration, local configuration, grants/revocation, raw RPC denial, device account, thread start/read"
-                )
+                print("PASS pause, disconnect, emergency stop and restart")
             finally:
                 process.terminate()
                 try:

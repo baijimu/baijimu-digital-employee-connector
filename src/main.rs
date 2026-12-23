@@ -4,24 +4,19 @@ mod events;
 mod history;
 mod invoke;
 mod invoke_dispatch;
+mod sessions;
 mod thread_state;
-mod worktrees;
 use app_server::CodexClient;
 use invoke_dispatch::invoke_http;
-mod baijimu_cli;
 mod child_process;
 mod cli;
 mod device;
 mod employee;
 mod employee_invocation;
 mod employee_management;
-mod employee_workspaces;
-mod json_compat;
 mod management;
 mod notification_stream;
 mod process_runtime;
-mod project_checkout;
-mod project_preparation;
 use process_runtime::*;
 use rand::{rngs::OsRng, RngCore};
 use serde_json::{json, Map, Value};
@@ -31,7 +26,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
@@ -55,8 +50,7 @@ struct AppState {
     // Snapshot the client at admission. Emergency stop retires the entire
     // generation so a slow request can never respawn the stopped process.
     runtime_operation: RwLock<Arc<CodexClient>>,
-    streams: Mutex<Vec<(u64, std::sync::Weak<TcpStream>)>>,
-    management_operation: Mutex<()>,
+    streams: Mutex<Vec<std::sync::Weak<TcpStream>>>,
 
     management_token: String,
 }
@@ -101,20 +95,16 @@ impl AppState {
             .map_err(|_| HttpError::internal("员工配置锁异常"))
     }
 
-    fn close_streams(&self, keep: impl Fn(u64) -> bool) {
-        self.streams
+    fn close_streams(&self) {
+        for socket in self
+            .streams
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|(workspace, weak)| {
-                let Some(stream) = weak.upgrade() else {
-                    return false;
-                };
-                if keep(*workspace) {
-                    return true;
-                }
-                let _ = stream.shutdown(std::net::Shutdown::Both);
-                false
-            });
+            .drain(..)
+            .filter_map(|weak| weak.upgrade())
+        {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
     }
 }
 fn main() {
@@ -148,7 +138,6 @@ fn start_server(options: ServerOptions) -> Result<(), String> {
     fs::write(pid_path(), format!("{}\n", std::process::id())).map_err(|e| e.to_string())?;
     let state = Arc::new(AppState {
         streams: Mutex::new(Vec::new()),
-        management_operation: Mutex::new(()),
         runtime_operation: RwLock::new(Arc::new(CodexClient::new(options))),
         management_token,
     });
@@ -206,7 +195,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) -> Result<(), 
                     .runtime_operation
                     .read()
                     .map_err(|_| HttpError::internal("员工配置锁异常"))?;
-                employee::require(client.state_dir())?.authorize(workspace)?;
+                employee::require(client.state_dir())?.check_enabled(&client)?;
                 let after = notification_stream::parse_cursor(request.last_event_id.as_deref())?;
                 let handle = Arc::new(
                     stream
@@ -217,8 +206,8 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) -> Result<(), 
                     .streams
                     .lock()
                     .map_err(|_| HttpError::internal("订阅锁异常"))?;
-                streams.retain(|(_, weak)| weak.strong_count() > 0);
-                streams.push((workspace, Arc::downgrade(&handle)));
+                streams.retain(|weak| weak.strong_count() > 0);
+                streams.push(Arc::downgrade(&handle));
                 Ok((
                     handle,
                     client.subscribe_notifications(workspace, after.as_ref()),
@@ -264,9 +253,6 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) -> Result<(), 
 const CONNECTOR_NAME: &str = "@baijimu/digital-employee-connector";
 const DEFAULT_LISTEN: &str = "stdio://";
 const MAX_EVENTS: usize = 1000;
-const DEFAULT_PROJECT_LIMIT: usize = 100;
-const DEFAULT_PROJECT_THREAD_PAGE_LIMIT: usize = 100;
-const DEFAULT_PROJECT_THREAD_MAX_PAGES: usize = 100;
 const MAX_THREAD_LIST_PAGES: usize = 100;
 const DEFAULT_THREAD_SORT_KEY: &str = "updated_at";
 const DEFAULT_THREAD_SORT_DIRECTION: &str = "desc";
@@ -411,5 +397,5 @@ fn parse_content_length(headers: &[u8]) -> Option<usize> {
 }
 
 fn print_help() {
-    println!("{} {}\nCommands: start [--host <loopback>] [--port <port>] [--daemon], status, stop, checkout-project, --version", CONNECTOR_NAME, VERSION);
+    println!("{} {}\nCommands: start [--host <loopback>] [--port <port>] [--daemon], status, stop, --version", CONNECTOR_NAME, VERSION);
 }

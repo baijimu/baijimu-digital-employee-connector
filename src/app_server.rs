@@ -417,6 +417,10 @@ impl CodexClient {
         self.events.subscribe_for(workspace, after)
     }
 
+    pub(crate) fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+
     pub(crate) fn retire(&self) {
         self.retired.store(true, Ordering::Release);
         self.shutdown();
