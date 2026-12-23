@@ -65,7 +65,7 @@ pub(crate) fn parameters(path: &str, body: Value, home: &str) -> Result<Value, H
     }
     for value in [source.get("cwd"), params.get("cwd")].into_iter().flatten() {
         if !matches!(path, "/invoke/resumeThread" | "/invoke/startTurn")
-            && value.as_str() != Some(home)
+            && !crate::device::same_directory(value.as_str(), home)
         {
             return Err(HttpError::new(409, "新会话和目录查询只接受设备用户主目录"));
         }
@@ -97,7 +97,7 @@ pub(crate) fn parameters(path: &str, body: Value, home: &str) -> Result<Value, H
     }
     if path == "/invoke/prepareProject"
         && (body.get("type").and_then(Value::as_str) != Some("LOCAL_DIRECTORY")
-            || body.get("directory").and_then(Value::as_str) != Some(home))
+            || !crate::device::same_directory(body.get("directory").and_then(Value::as_str), home))
     {
         return Err(HttpError::new(403, "远端只能确认本机用户主目录"));
     }

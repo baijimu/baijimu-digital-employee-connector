@@ -97,13 +97,44 @@ pub(crate) fn user_home() -> Result<String, HttpError> {
         return Err(invalid());
     }
     let text = canonical.to_str().ok_or_else(invalid)?;
-    #[cfg(windows)]
-    let text = text
-        .strip_prefix(r"\\?\")
-        .filter(|s| s.as_bytes().get(1) == Some(&b':'))
-        .unwrap_or(text);
+    let text = protocol_path(text);
     if text.len() > 1024 || text.trim() != text || text.chars().any(char::is_control) {
         return Err(invalid());
     }
     Ok(text.into())
+}
+
+// Codex and Windows canonicalize may disagree on the verbatim drive prefix.
+// Do not resolve arbitrary input, follow links or fold path components.
+pub(crate) fn protocol_path(text: &str) -> &str {
+    #[cfg(windows)]
+    if let Some(drive) = text.strip_prefix(r"\\?\") {
+        if drive
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+            && drive.as_bytes().get(1..3) == Some(b":\\")
+        {
+            return drive;
+        }
+    }
+    text
+}
+
+pub(crate) fn same_directory(actual: Option<&str>, expected: &str) -> bool {
+    actual.map(protocol_path) == Some(protocol_path(expected))
+}
+
+#[test]
+fn compare_directory_spellings() {
+    let drive = r"C:\Users\fixture";
+    let verbatim = r"\\?\C:\Users\fixture";
+    assert_eq!(same_directory(Some(verbatim), drive), cfg!(windows));
+    assert_eq!(same_directory(Some(drive), verbatim), cfg!(windows));
+    assert!(!same_directory(Some(r"\\?\C:\Users\other"), drive));
+    assert!(!same_directory(
+        Some(r"\\?\C:\Users\fixture\..\other"),
+        drive
+    ));
+    assert!(!same_directory(None, drive));
 }

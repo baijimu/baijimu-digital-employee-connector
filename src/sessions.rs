@@ -150,14 +150,7 @@ impl Assignment {
             return Ok(task);
         }
         let canonical = path.canonicalize().map_err(|_| conflict())?;
-        #[cfg(windows)]
-        let matches = canonical == path
-            || canonical
-                .to_str()
-                .and_then(|s| s.strip_prefix(r"\\?\"))
-                .is_some_and(|s| Path::new(s) == path);
-        #[cfg(not(windows))]
-        let matches = canonical == path;
+        let matches = crate::device::same_directory(canonical.to_str(), &self.source);
         if !matches {
             return Err(conflict());
         }
@@ -240,7 +233,16 @@ pub(crate) fn invoke(
         && !turn
         && !matches!(path, "/invoke/steerTurn" | "/invoke/respondToRequest")
     {
-        return crate::invoke::handle_invoke(path, &body, client, &scope);
+        let mut reply = crate::invoke::handle_invoke(path, &body, client, &scope)?;
+        if path == "/invoke/readThread" {
+            if let Some(original) = record.as_ref().filter(|r| r.tree.is_none()) {
+                let cwd = &mut reply["result"]["thread"]["cwd"];
+                if crate::device::same_directory(cwd.as_str(), &original.source) {
+                    *cwd = json!(original.source);
+                }
+            }
+        }
+        return Ok(reply);
     }
     let task = if let Some(record) = record.as_ref() {
         record.directory(root)?
@@ -255,10 +257,10 @@ pub(crate) fn invoke(
         {
             // Earlier worktree clients carried the repository root as their
             // session hint. Never use that hint to choose the actual path.
-            if supplied.as_str() != Some(expected)
-                && !record
-                    .as_ref()
-                    .is_some_and(|r| r.tree.is_some() && supplied.as_str() == Some(&r.source))
+            if !crate::device::same_directory(supplied.as_str(), expected)
+                && !record.as_ref().is_some_and(|r| {
+                    r.tree.is_some() && crate::device::same_directory(supplied.as_str(), &r.source)
+                })
             {
                 return Err(conflict());
             }
@@ -273,15 +275,17 @@ pub(crate) fn invoke(
         }
     }
     let starting = start.then(|| client.begin_thread());
-    let result = crate::invoke::handle_invoke(path, &body, client, &scope)?;
+    let mut result = crate::invoke::handle_invoke(path, &body, client, &scope)?;
     if start || resume {
         let thread = &result["result"]["thread"];
         let returned = thread["id"]
             .as_str()
             .filter(|id| !id.is_empty())
             .ok_or_else(conflict)?;
-        if thread["cwd"].as_str().map(Path::new) != Some(task.as_path())
-            || (resume && id.as_deref() != Some(returned))
+        if !crate::device::same_directory(
+            thread["cwd"].as_str(),
+            task.to_str().ok_or_else(conflict)?,
+        ) || (resume && id.as_deref() != Some(returned))
         {
             client.shutdown();
             return Err(conflict());
@@ -289,6 +293,7 @@ pub(crate) fn invoke(
         if let Some(starting) = starting {
             starting.commit(returned, workspace, || scope.assign(returned, home))?;
         }
+        result["result"]["thread"]["cwd"] = json!(task);
     }
     Ok(result)
 }

@@ -11,9 +11,11 @@ function render(state) {
   el('controls').hidden = !confirmed;
   el('stop-info').hidden = !confirmed;
   el('pause').hidden = !enabled;
-  el('resume').hidden = enabled;
   el('check').hidden = !confirmed;
-  el('home').textContent = state.workingDirectory;
+  el('home').textContent = state.workingDirectory || state.homeError;
+  el('enable').hidden = Boolean(state.homeError);
+  el('resume').hidden = enabled || Boolean(state.homeError);
+  if (state.homeError) el('summary').textContent = '主目录不可用。请检查设备环境后刷新状态。';
   el('codex-home').textContent = state.codexHome;
   el('process').textContent = appServer.running
     ? (appServer.initialized ? '运行中' : '启动中') : '未运行，按需启动';

@@ -22,10 +22,16 @@ pub(crate) fn handle(
 
 fn view(client: &crate::CodexClient) -> Result<Value, HttpError> {
     let access = employee::load(client.state_dir())?;
+    let home = crate::device::user_home();
+    let (directory, error) = match home {
+        Ok(path) => (Some(path), None),
+        Err(error) => (None, Some(error.message)),
+    };
     Ok(json!({
         "confirmed":access.is_some(),
         "enabled":!client.is_retired() && access.is_some_and(|access|access.enabled),
-        "workingDirectory":crate::device::user_home()?,
+        "workingDirectory":directory,
+        "homeError":error,
         "codexHome":client.active_codex_home(),
         "appServer":client.status()["appServer"]
     }))
@@ -53,6 +59,9 @@ fn change(path: &str, body: &Value, state: &AppState) -> Result<Value, HttpError
     } else {
         if body != &json!({}) {
             return Err(HttpError::new(400, "不接受额外设置"));
+        }
+        if path == "/management/employee/resume" {
+            crate::device::user_home()?;
         }
         employee::require(root).map(|mut current| {
             current.enabled = path == "/management/employee/resume";

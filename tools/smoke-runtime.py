@@ -522,7 +522,20 @@ def main():
                     and (cwd / "file").read_text() == "employee draft"
                 )
                 print("PASS real command in user home with filtered host variables")
-                assert request("/management/employee/stop", {})[0] == 200
+                moved = root / "unavailable-home"
+                home.rename(moved)
+                try:
+                    code, stopped = request("/management/employee/stop", {})
+                    assert (
+                        code == 200
+                        and not stopped["data"]["enabled"]
+                        and stopped["data"]["homeError"]
+                    ), stopped
+                    assert request("/management/employee/resume", {})[0] == 409
+                    assert not request("/management/employee")[1]["data"]["enabled"]
+                finally:
+                    moved.rename(home)
+                print("PASS emergency stop while user home unavailable")
                 if os.name == "posix":
                     try:
                         os.kill(child_pid, 0)
