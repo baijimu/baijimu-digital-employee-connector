@@ -26,7 +26,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 @media (max-width: 480px) { main { padding: 12px; } section { padding: 18px 14px; } .model-heading { flex-wrap: wrap; } }
 @media (prefers-color-scheme: dark) { :root { color: #e2e8f2; background: #141b28; } section { background: #1c2636; border-color: #354258; } p, .section-heading span { color: #aab8cc; } input, textarea, select, button { border-color: #4e607b; } #notice { background: #233753; } #notice[data-error=true] { background: #492821; color: #ffc6b8; } .workspace-list label { border-color: #354258; } select option { background: #1c2636; } }
 #employee-stop { color: #ac3021; border-color: #e8ada6; background: #fff0ed; }
-#task-root { overflow-wrap: anywhere; user-select: text; }
+[hidden] { display: none !important; }
+#device-home, #task-root { overflow-wrap: anywhere; user-select: text; }
 #safety p, #directory-info, #task-root { font-size: 13px; line-height: 1.6; }
 @media (prefers-color-scheme: dark) {
   #employee-stop { color: #ffc6b8; border-color: #925954; background: #492821; }

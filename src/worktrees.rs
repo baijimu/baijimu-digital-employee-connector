@@ -1,7 +1,7 @@
 //! Local task assignment binds a Codex thread to a registered Git worktree.
 //! No remote request can select a path, ref, executable or checkout option.
 use crate::{
-    child_process::{private_dir, private_environment},
+    child_process::{git_environment, private_dir},
     employee::Employee,
     CodexClient, HttpError,
 };
@@ -26,7 +26,7 @@ fn git(root: &Path, source: &Path) -> Result<Command, HttpError> {
     let runtime = private_dir(root, "runtime").map_err(io)?;
     let hooks = private_dir(&runtime, "no-hooks").map_err(io)?;
     let mut cmd = Command::new("git");
-    private_environment(&mut cmd, &runtime).map_err(io)?;
+    git_environment(&mut cmd);
     cmd.current_dir(source)
         .stdin(Stdio::null())
         .arg("-c")
@@ -92,59 +92,90 @@ fn validate_tree(root: &Path, source: &str, parent: &Path, task: &Path) -> Resul
     Err(conflict())
 }
 
-fn binding(root: &Path, id: &str) -> Result<PathBuf, HttpError> {
-    let dir = private_dir(root, "assignments").map_err(io)?;
-    Ok(dir.join(format!("{:x}", Sha256::digest(id.as_bytes()))))
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Assignment {
+    binding: String,
+    workspace: u64,
+    source: String,
+    tree: Option<String>,
 }
 
-fn assign(root: &Path, id: &str, task: &Path) -> Result<(), HttpError> {
-    use std::io::Write;
-    let name = task
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(conflict)?;
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(binding(root, id)?)
-        .map_err(io)?;
-    file.write_all(name.as_bytes())
-        .and_then(|_| file.sync_all())
-        .map_err(io)
+pub(crate) struct Scope<'a> {
+    pub root: &'a Path,
+    pub employee: &'a Employee,
+    pub workspace: u64,
 }
-
-fn assigned(root: &Path, id: &str, parent: &Path) -> Result<PathBuf, HttpError> {
-    let entry = binding(root, id)?;
-    if !fs::symlink_metadata(&entry).is_ok_and(|m| m.is_file() && m.len() == 32) {
+impl Scope<'_> {
+    pub fn source(&self) -> Result<&str, HttpError> {
+        self.employee
+            .working_directory
+            .as_deref()
+            .ok_or_else(conflict)
+    }
+    pub fn owns(&self, id: &str) -> bool {
+        self.assignment(id).is_ok()
+    }
+    fn assignment(&self, id: &str) -> Result<Assignment, HttpError> {
+        let entry = read_assignment(self.root, id)?;
+        if entry.workspace != self.workspace || !entry.matches(self.employee) {
+            return Err(conflict());
+        }
+        Ok(entry)
+    }
+    fn assign(&self, id: &str, tree: Option<String>) -> Result<(), HttpError> {
+        use std::io::Write;
+        let record = Assignment {
+            binding: self.employee.binding()?.into(),
+            workspace: self.workspace,
+            source: self.source()?.into(),
+            tree,
+        };
+        let data = serde_json::to_vec(&record).map_err(|_| conflict())?;
+        private_dir(self.root, "owned-sessions").map_err(io)?;
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(record_path(self.root, id))
+            .map_err(io)?;
+        file.write_all(&data)
+            .and_then(|_| file.sync_all())
+            .map_err(io)
+    }
+}
+impl Assignment {
+    fn matches(&self, e: &Employee) -> bool {
+        e.binding().ok() == Some(self.binding.as_str())
+            && e.working_directory.as_ref() == Some(&self.source)
+            && e.git_worktree == self.tree.is_some()
+    }
+}
+fn record_path(root: &Path, id: &str) -> PathBuf {
+    root.join("owned-sessions")
+        .join(format!("{:x}", Sha256::digest(id.as_bytes())))
+}
+fn read_assignment(root: &Path, id: &str) -> Result<Assignment, HttpError> {
+    let path = record_path(root, id);
+    if !fs::symlink_metadata(root.join("owned-sessions")).is_ok_and(|m| m.is_dir())
+        || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 65536)
+    {
         return Err(conflict());
     }
-    let name = fs::read_to_string(entry).map_err(io)?;
-    if name.len() != 32 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let record: Assignment =
+        serde_json::from_slice(&fs::read(path).map_err(io)?).map_err(|_| conflict())?;
+    if record
+        .tree
+        .as_ref()
+        .is_some_and(|name| name.len() != 32 || !name.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
         return Err(conflict());
     }
-    Ok(parent.join(name))
+    Ok(record)
 }
-
-const PROFILE: &str = "baijimu-employee";
-
-fn permissions() -> Result<Value, HttpError> {
-    let program = crate::codex_binary::command();
-    if !Path::new(&program).is_absolute() || !Path::new(&program).is_file() {
-        return Err(HttpError::new(
-            409,
-            "独立工作树需要可定位的 codex 可执行文件",
-        ));
-    }
-    Ok(json!({
-        "allow_login_shell":false,
-        "default_permissions":PROFILE,
-        "permissions":{(PROFILE):{"filesystem":{
-            ":minimal":"read",
-            (program):"read",
-            ":workspace_roots":{".":"write",".git":"read",".codex":"read",".agents":"read",
-                "**/.env":"deny","**/.env.*":"deny","**/.npmrc":"deny","**/.netrc":"deny"}
-        }}}
-    }))
+pub(crate) fn event_workspace(root: &Path, id: &str) -> Option<u64> {
+    let entry = read_assignment(root, id).ok()?;
+    let employee = crate::employee::require(root).ok()?;
+    entry.matches(&employee).then_some(entry.workspace)
 }
 
 pub(crate) fn invoke(
@@ -154,100 +185,101 @@ pub(crate) fn invoke(
     workspace: u64,
     client: &CodexClient,
 ) -> Result<Value, HttpError> {
-    let start = path == "/invoke/startThread";
-    let turn = path == "/invoke/startTurn";
-    let resume = path == "/invoke/resumeThread";
     let root = client.state_dir();
-    if !(start
-        || turn
-        || resume
-        || matches!(path, "/invoke/steerTurn" | "/invoke/respondToRequest"))
-    {
-        return crate::invoke::handle_invoke(path, &body, client);
-    }
-    let source = employee.working_directory.as_deref().ok_or_else(conflict)?;
-    let thread = if start {
-        None
-    } else {
-        Some(
-            body["threadId"]
-                .as_str()
-                .filter(|id| !id.is_empty())
-                .ok_or_else(|| HttpError::new(400, "缺少会话编号"))?,
-        )
+    let scope = Scope {
+        root,
+        employee,
+        workspace,
     };
-    if !employee.git_worktree {
-        if let Some(id) = thread {
-            if binding(root, id)?.try_exists().map_err(io)? {
-                return Err(conflict());
+    let start = path == "/invoke/startThread";
+    let resume = path == "/invoke/resumeThread";
+    let turn = path == "/invoke/startTurn";
+    let id = body
+        .get("threadId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    if !start && id.is_none() {
+        if body.get("threadId").is_some()
+            || !matches!(
+                path,
+                "/invoke/status"
+                    | "/invoke/listThreads"
+                    | "/invoke/listSessions"
+                    | "/invoke/listProjects"
+                    | "/invoke/searchThreads"
+                    | "/invoke/listApps"
+                    | "/invoke/recentEvents"
+            )
+        {
+            return Err(HttpError::new(400, "缺少会话编号"));
+        }
+        return crate::invoke::handle_invoke(path, &body, client, &scope);
+    }
+    let record = id.as_deref().map(|id| scope.assignment(id)).transpose()?;
+    if !start
+        && !resume
+        && !turn
+        && !matches!(path, "/invoke/steerTurn" | "/invoke/respondToRequest")
+    {
+        return crate::invoke::handle_invoke(path, &body, client, &scope);
+    }
+    let source = scope.source()?;
+    if Path::new(source).canonicalize().map_err(io)? != Path::new(source) {
+        return Err(conflict());
+    }
+    let mut tree = None;
+    let task = if employee.git_worktree {
+        let parent = folder(root, source, workspace)?;
+        let name = if start {
+            format!("{:032x}", rand::random::<u128>())
+        } else {
+            record.and_then(|r| r.tree).ok_or_else(conflict)?
+        };
+        let target = parent.join(&name);
+        if start {
+            let out = git(root, Path::new(source))?
+                .args(["worktree", "add", "--detach"])
+                .arg(&target)
+                .arg("HEAD")
+                .output()
+                .map_err(io)?;
+            if !out.status.success() {
+                return Err(HttpError::new(
+                    409,
+                    "创建独立工作树失败，请检查 Git、文件权限和剩余空间",
+                ));
             }
         }
-        if Path::new(source).canonicalize().map_err(io)? != Path::new(source) {
-            return Err(conflict());
-        }
-        return crate::invoke::handle_invoke(path, &body, client);
-    }
-    let policy = permissions()?;
-    let parent = folder(root, source, workspace)?;
-    let task = if start {
-        let target = parent.join(format!("{:032x}", rand::random::<u128>()));
-        let out = git(root, Path::new(source))?
-            .args(["worktree", "add", "--detach"])
-            .arg(&target)
-            .arg("HEAD")
-            .output()
-            .map_err(io)?;
-        if !out.status.success() {
-            return Err(HttpError::new(
-                409,
-                "创建独立工作树失败，请检查 Git、文件权限和剩余空间",
-            ));
-        }
+        validate_tree(root, source, &parent, &target)?;
+        tree = Some(name);
         target
     } else {
-        assigned(root, thread.ok_or_else(conflict)?, &parent)?
+        PathBuf::from(source)
     };
-    validate_tree(root, source, &parent, &task)?;
-    if start || turn || resume {
-        if !body["params"].is_object() {
-            body["params"] = json!({});
-        }
-        body["params"]["approvalPolicy"] = json!("never");
-        if turn {
-            // Inherit the verified thread profile. A legacy sandboxPolicy
-            // override would discard the restricted read boundary.
-            body.as_object_mut().unwrap().remove("cwd");
-        } else {
-            if start {
-                body["cwd"] = json!(task);
-            }
-            body["params"]["cwd"] = json!(task);
-            body["params"]["config"] = policy;
-        }
+    if start || turn {
+        body["cwd"] = json!(task);
     }
-    let result = crate::invoke::handle_invoke(path, &body, client)?;
+    if resume {
+        body["params"]["cwd"] = json!(task);
+    }
+    let starting = start.then(|| client.begin_thread());
+    let result = crate::invoke::handle_invoke(path, &body, client, &scope)?;
     if start || resume {
-        let session = &result["result"];
-        if session["thread"]["cwd"].as_str().map(Path::new) != Some(task.as_path())
-            || session["activePermissionProfile"]["id"] != PROFILE
-            || session["approvalPolicy"] != "never"
-            || session["sandbox"]["networkAccess"] != false
-            || session["runtimeWorkspaceRoots"] != json!([task])
+        let thread = &result["result"]["thread"];
+        let returned = thread["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(conflict)?;
+        if thread["cwd"].as_str().map(Path::new) != Some(task.as_path())
+            || (resume && id.as_deref() != Some(returned))
         {
             client.shutdown();
-            return Err(HttpError::new(
-                409,
-                "codex 未确认独立目录或受限权限配置，已关闭私有运行时。请检查本机版本及配置。",
-            ));
+            return Err(conflict());
         }
-    }
-    if start {
-        let id = result
-            .pointer("/result/thread/id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(conflict)?;
-        assign(root, id, &task)?;
+        if let Some(starting) = starting {
+            starting.commit(returned, workspace, || scope.assign(returned, tree))?;
+        }
     }
     Ok(result)
 }
@@ -256,31 +288,37 @@ pub(crate) fn invoke(
 mod tests {
     use super::*;
     #[test]
-    fn binding_is_immutable_and_cannot_supply_a_path() {
+    fn scope_follows_binding_workspace_and_directory() {
         let dir = std::env::temp_dir().join(format!("task-{:016x}", rand::random::<u64>()));
+        let mut employee = Employee::registered("test".into(), "".into(), true).unwrap();
+        employee.working_directory = Some(dir.to_string_lossy().into_owned());
         fs::create_dir(&dir).unwrap();
-        let dir = dir.canonicalize().unwrap();
-        let task = dir.join("ef".repeat(16));
+        crate::employee::save(&dir, &employee).unwrap();
+        let mut scope = Scope {
+            root: &dir,
+            employee: &employee,
+            workspace: 1,
+        };
         let id = "../untrusted-thread";
-        assert!(assigned(&dir, id, &dir).is_err());
-        assign(&dir, id, &task).unwrap();
-        assert_eq!(assigned(&dir, id, &dir).unwrap(), task);
-        assert!(assign(&dir, id, &task).is_err());
-        let record = binding(&dir, id).unwrap();
-        assert!(record.starts_with(dir.join("assignments")));
-        fs::write(record, "../".repeat(10) + "ab").unwrap();
-        assert!(assigned(&dir, id, &dir).is_err());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn private_runtime_refuses_external_links() {
-        let dir = std::env::temp_dir().join(format!("link-{:016x}", rand::random::<u64>()));
-        fs::create_dir(&dir).unwrap();
-        fs::create_dir(dir.join("personal")).unwrap();
-        std::os::unix::fs::symlink(dir.join("personal"), dir.join("home")).unwrap();
-        assert!(private_environment(&mut Command::new("git"), &dir).is_err());
+        assert!(!scope.owns(id));
+        scope.assign(id, None).unwrap();
+        assert!(scope.owns(id));
+        assert!(scope.assign(id, None).is_err());
+        assert_eq!(event_workspace(&dir, id), Some(1));
+        scope.workspace = 2;
+        assert!(!scope.owns(id));
+        scope.workspace = 1;
+        let mut other = employee.clone();
+        other.working_directory = None;
+        scope.employee = &other;
+        assert!(!scope.owns(id));
+        let mut other = Employee::registered("test".into(), "".into(), true).unwrap();
+        other.working_directory = employee.working_directory.clone();
+        scope.employee = &other;
+        assert!(!scope.owns(id));
+        assert!(record_path(&dir, id).starts_with(dir.join("owned-sessions")));
+        fs::write(record_path(&dir, id), "invalid").unwrap();
+        assert!(!scope.owns(id));
         fs::remove_dir_all(dir).unwrap();
     }
 }

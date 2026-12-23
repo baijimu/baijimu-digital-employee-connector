@@ -3,12 +3,16 @@ use crate::HttpError;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fs, io::Write, path::Path};
 
-const SCHEMA_VERSION: &str = "1.0.0";
+const SCHEMA_VERSION: &str = "2.0.0";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Employee {
     pub schema_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<String>,
     pub name: String,
     pub description: String,
     pub enabled: bool,
@@ -22,6 +26,8 @@ impl Employee {
     pub fn registered(name: String, description: String, enabled: bool) -> Result<Self, HttpError> {
         let employee = Self {
             schema_version: SCHEMA_VERSION.into(),
+            device: Some(crate::device::fingerprint()?.into()),
+            binding: Some(format!("{:032x}", rand::random::<u128>())),
             name,
             description,
             enabled,
@@ -36,7 +42,16 @@ impl Employee {
     fn validate(&self) -> Result<(), HttpError> {
         let version = semver::Version::parse(&self.schema_version)
             .map_err(|_| HttpError::internal("员工配置版本无效"))?;
-        if version.to_string() != SCHEMA_VERSION {
+        let hex = |s: &String, len| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let valid = match version.to_string().as_str() {
+            "1.0.0" => self.device.is_none() && self.binding.is_none(),
+            SCHEMA_VERSION => {
+                self.device.as_ref().is_some_and(|v| hex(v, 64))
+                    && self.binding.as_ref().is_some_and(|v| hex(v, 32))
+            }
+            _ => false,
+        };
+        if !valid {
             return Err(HttpError::internal("不支持此员工配置版本"));
         }
         if self.name.trim().is_empty()
@@ -56,7 +71,22 @@ impl Employee {
         Ok(())
     }
 
+    pub fn binding(&self) -> Result<&str, HttpError> {
+        if self.device.as_deref() == Some(crate::device::fingerprint()?) {
+            if let Some(id) = &self.binding {
+                return Ok(id);
+            }
+        }
+        Err(HttpError::coded(
+            403,
+            "请在本机确认专用设备绑定并重新授权工作区",
+            "DEVICE_BINDING_REQUIRED",
+            serde_json::json!({}),
+        ))
+    }
+
     pub fn authorize(&self, workspace: u64) -> Result<(), HttpError> {
+        self.binding()?;
         if !self.enabled || !self.authorized_workspace_ids.contains(&workspace) {
             return Err(HttpError::coded(
                 403,

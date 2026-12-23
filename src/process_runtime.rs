@@ -189,21 +189,11 @@ pub(crate) fn connector_home() -> PathBuf {
         .unwrap_or_else(|| home_dir().join(".baijimu-digital-employee-connector"))
 }
 
-pub(crate) fn employee_codex_home() -> PathBuf {
-    connector_home().join("runtime").join("codex")
-}
-
-pub(crate) fn prepare_employee_home(path: &Path) -> Result<(), String> {
-    fs::create_dir_all(path).map_err(|e| e.to_string())?;
-    let actual = path.canonicalize().map_err(|e| e.to_string())?;
-    if let Ok(desktop) = home_dir().join(".codex").canonicalize() {
-        if actual == desktop || actual.starts_with(&desktop) {
-            return Err("数字员工运行目录不能指向用户桌面 Codex 目录".into());
-        }
-    }
-    #[cfg(unix)]
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
-    Ok(())
+pub(crate) fn device_codex_home() -> PathBuf {
+    env::var_os("CODEX_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".codex"))
 }
 
 pub(crate) fn management_token_path() -> PathBuf {

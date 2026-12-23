@@ -7,17 +7,17 @@ pub(crate) fn account(
     path: &str,
     state: &AppState,
 ) -> Option<Result<Value, HttpError>> {
-    let (rpc, params) = match (method, path) {
-        ("GET", "/management/account/read") => ("account/read", json!({"refreshToken":false})),
-        ("POST", "/management/account/login") => ("account/login/start", json!({"type":"chatgpt"})),
-        ("POST", "/management/account/logout") => ("account/logout", json!({})),
-        _ => return None,
-    };
-    Some(
-        state
-            .client()
-            .and_then(|client| client.request(rpc, params, None)),
-    )
+    if (method, path) != ("GET", "/management/account/read") {
+        return None;
+    }
+    Some((|| {
+        let client = state.client()?;
+        crate::employee::require(client.state_dir())?.binding()?;
+        let result = client.request("account/read", json!({"refreshToken":false}), None)?;
+        Ok(
+            json!({"account":result["account"].as_object().map(|a|json!({"email":a.get("email"),"type":a.get("type"),"planType":a.get("planType")}))}),
+        )
+    })())
 }
 
 pub(crate) fn route(
@@ -37,6 +37,7 @@ pub(crate) fn route(
             Ok(state.client()?.status())
         }
         ("POST", "/management/v1/projects/checkout") => {
+            crate::employee::require(state.client()?.state_dir())?.binding()?;
             let _lock = state
                 .management_operation
                 .lock()

@@ -141,6 +141,16 @@ class ReleaseArtifactsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate({"PUBLISH": "false", "RECOVERY_RUN_ID": "123"})
 
+    def test_readback_after_creation_retries_only_confirmed_absence(self):
+        draft = {"tag_name": "v1.0.0", "draft": True}
+        with patch.object(native.time, "sleep"), patch.object(native, "github_release", side_effect=[None, draft]) as read:
+            self.assertEqual(native.read_created_release("owner/repo", "v1.0.0"), draft)
+            self.assertEqual(read.call_count, 2)
+        with patch.object(native, "github_release", side_effect=RuntimeError("denied")) as read:
+            with self.assertRaisesRegex(RuntimeError, "denied"):
+                native.read_created_release("owner/repo", "v1.0.0")
+            self.assertEqual(read.call_count, 1)
+
     def test_github_auth_or_network_failure_is_not_release_absence(self):
         for response in ["HTTP/2.0 403 Forbidden\n\n{}", "HTTP/2.0 500 Server Error\n\n{}", ""]:
             with patch.object(native.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, response, "private diagnostic")):

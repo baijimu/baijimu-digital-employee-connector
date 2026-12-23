@@ -11,6 +11,7 @@ use invoke_dispatch::invoke_http;
 mod baijimu_cli;
 mod child_process;
 mod cli;
+mod device;
 mod employee;
 mod employee_invocation;
 mod employee_management;
@@ -132,6 +133,17 @@ fn start_server(options: ServerOptions) -> Result<(), String> {
     }
     let listener =
         TcpListener::bind((options.host.as_str(), options.port)).map_err(|e| e.to_string())?;
+    let root = connector_home();
+    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let instance = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join("employee.lock"))
+        .map_err(|e| e.to_string())?;
+    instance
+        .try_lock()
+        .map_err(|e| format!("无法独占本机数字员工实例: {e}"))?;
     let management_token = load_or_create_management_token()?;
     fs::write(pid_path(), format!("{}\n", std::process::id())).map_err(|e| e.to_string())?;
     let state = Arc::new(AppState {
@@ -207,7 +219,10 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) -> Result<(), 
                     .map_err(|_| HttpError::internal("订阅锁异常"))?;
                 streams.retain(|(_, weak)| weak.strong_count() > 0);
                 streams.push((workspace, Arc::downgrade(&handle)));
-                Ok((handle, client.subscribe_notifications(after.as_ref())))
+                Ok((
+                    handle,
+                    client.subscribe_notifications(workspace, after.as_ref()),
+                ))
             });
         return match subscription {
             Ok((_handle, subscription)) => notification_stream::serve(&mut stream, subscription),

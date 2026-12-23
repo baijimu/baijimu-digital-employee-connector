@@ -41,6 +41,15 @@ def github_release(repo,tag):
  if result.returncode or status!='200' or not separator:raise RuntimeError('GitHub release lookup failed; absence was not confirmed')
  return json.loads(body)
 
+def read_created_release(repo,tag):
+ # GitHub may acknowledge creation before the draft is visible in its list.
+ # Only retry confirmed absence, never retry creation or mask lookup errors.
+ for delay in (0,1,2,4,8,16):
+  if delay:time.sleep(delay)
+  release=github_release(repo,tag)
+  if release is not None:return release
+ raise RuntimeError('Created GitHub release could not be read back')
+
 def immutable_upload(tool,path,key):
  url=os.environ['OSS_PUBLIC_BASE'].rstrip('/')+'/'+key
  existing=get(url);content=path.read_bytes()
@@ -83,8 +92,7 @@ def main():
   release=github_release(repo,tag)
   if release is None:
    run(['gh','release','create',tag,'--repo',repo,'--verify-tag','--draft','--title',manifest['name']+' '+version,'--notes','独立数字员工 Connector；签名制品与来源版本分开验证，市场提交仍需独立审核。'])
-   release=github_release(repo,tag)
-   if release is None:raise RuntimeError('Created GitHub release could not be read back')
+   release=read_created_release(repo,tag)
   assets={asset['name'] for asset in release['assets']}
   files=[oss_path,*[out/r['name'] for r in rows],*[out/(r['name']+'.sha256') for r in rows]]
   for path in files:

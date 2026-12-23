@@ -42,10 +42,11 @@ pub fn prepare(request: CheckoutRequest) -> Result<CheckoutResult> {
     fs::create_dir_all(directory.parent().context("平台项目检出目录缺少父目录")?)
         .with_context(|| format!("创建平台项目目录失败: {}", directory.display()))?;
     let mut command =
-        crate::baijimu_cli::command().context("Bridge Agent 未提供平台管理的 baijimu CLI")?;
+        crate::baijimu_cli::command().context("Bridge Agent 未提供平台管理的 baijimu")?;
     crate::child_process::isolate_from_connector_environment(&mut command);
     command
         .args([
+            "workspace",
             "project",
             "checkout",
             &request.project_id.to_string(),
@@ -64,7 +65,7 @@ pub fn prepare(request: CheckoutRequest) -> Result<CheckoutResult> {
     }
     let output = command
         .output()
-        .context("启动 baijimu project checkout 失败；请先安装平台管理的 baijimu CLI")?;
+        .context("启动 baijimu workspace project checkout 失败；请先安装平台管理的 baijimu")?;
     if !output.status.success() {
         bail!(
             "平台项目检出失败: {}",
@@ -72,7 +73,7 @@ pub fn prepare(request: CheckoutRequest) -> Result<CheckoutResult> {
         );
     }
     let checkout: Value = crate::json_compat::from_slice(&output.stdout)
-        .context("baijimu project checkout 未返回合法JSON")?;
+        .context("baijimu workspace project checkout 未返回合法JSON")?;
     let canonical_directory = fs::canonicalize(&directory)
         .with_context(|| format!("检出目录回查失败: {}", directory.display()))?;
     let branch = required_json_string(&checkout, "branch")?;
@@ -145,15 +146,11 @@ fn inspect_existing(directory: &Path, request: &CheckoutRequest) -> Result<Check
 
 fn git_output(directory: &Path, args: &[&str]) -> Result<String> {
     let mut git = Command::new("git");
-    let runtime =
-        crate::child_process::private_dir(&crate::process_runtime::connector_home(), "runtime")?;
-    crate::child_process::private_environment(&mut git, &runtime)?;
+    crate::child_process::git_environment(&mut git);
     let output = git
         .arg("-C")
         .arg(directory)
         .args(args)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .with_context(|| format!("执行 git {} 失败", args.join(" ")))?;
     if !output.status.success() {
@@ -172,7 +169,7 @@ fn required_json_string(value: &Value, key: &str) -> Result<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
-        .with_context(|| format!("baijimu project checkout 响应缺少{key}"))
+        .with_context(|| format!("baijimu workspace project checkout 响应缺少{key}"))
 }
 
 fn projects_root() -> Result<PathBuf> {

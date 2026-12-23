@@ -2,16 +2,16 @@ const notice = document.querySelector('#notice');
 const employeeForm = document.querySelector('#employee-form');
 const executionForm = document.querySelector('#execution-form');
 const authorizationForm = document.querySelector('#authorization-form');
-const isolated = executionForm.elements.gitWorktree;
+const worktree = executionForm.elements.gitWorktree;
 const stopButton = document.querySelector('#employee-stop');
 function describeMode() {
-  document.querySelector('#directory-info').textContent = isolated.checked
-    ? '选择有提交的 Git 仓库根目录。新会话从 HEAD 开始，代码命令不开放网络或提权。旧会话不能切入新工作树。工作树保留供您检查，不自动合并。'
+  document.querySelector('#directory-info').textContent = worktree.checked
+    ? '选择有提交的 Git 仓库根目录。新会话从 HEAD 检出，仍使用设备的权限和凭据。工作树保留供您检查，不自动合并。'
     : '直接在所选目录执行，会修改其中的文件。请使用数字员工专用目录，避免与正在编辑的文件冲突。';
 }
-isolated.addEventListener('change', describeMode);
+worktree.addEventListener('change', describeMode);
 let busy = false;
-let registered = false;
+let bound = false;
 let workspaceChoices = [];
 let workspacesLoaded = false;
 
@@ -24,8 +24,9 @@ function lock(value) {
   busy = value;
   document.querySelectorAll('button:not(#employee-stop)').forEach(button => { button.disabled = value; });
   document.querySelector('#employee-fields').disabled = value;
-  document.querySelector('#execution-fields').disabled = value || !registered;
-  document.querySelector('#authorization-fields').disabled = value || !registered;
+  document.querySelector('[data-operation="accountRead"]').disabled = value || !bound;
+  document.querySelector('#execution-fields').disabled = value || !bound;
+  document.querySelector('#authorization-fields').disabled = value || !bound;
 }
 
 async function operation(name, payload, apply) {
@@ -45,19 +46,27 @@ async function operation(name, payload, apply) {
 
 function render(state) {
   const employee = state.employee;
-  registered = employee !== null;
-  document.querySelector('#safety').hidden = !registered;
-  isolated.checked = employee?.gitWorktree ?? !employee?.workingDirectory;
+  bound = state.deviceBound === true;
+  document.querySelector('#migration').hidden = bound || !employee;
+  document.querySelector('#device-home').textContent = 'Codex 目录 · ' + state.codexHome;
+  document.querySelector('#consent').hidden = bound;
+  employeeForm.elements.confirmDevice.required = !bound;
+  employeeForm.elements.confirmDevice.checked = false;
+  if (bound && !document.querySelector('#account-status').dataset.loaded) {
+    document.querySelector('#account-status').textContent = '可检查本机已有的 Codex 登录。';
+  }
+  document.querySelector('#safety').hidden = !bound;
+  worktree.checked = employee?.gitWorktree ?? false;
   describeMode();
   const taskRoot = document.querySelector('#task-root');
   taskRoot.hidden = !employee?.gitWorktree;
   taskRoot.textContent = employee?.gitWorktree ? '工作树保存位置 · ' + state.taskRoot : '';
-  document.querySelector('#registration-status').textContent = !registered
-    ? '未注册' : employee.enabled ? '已注册 · 已启用' : '已注册 · 已停用';
-  document.querySelector('#save-employee').textContent = registered ? '保存员工资料' : '注册员工';
+  document.querySelector('#registration-status').textContent = !bound
+    ? '待本机确认' : employee.enabled ? '已绑定 · 已启用' : '已绑定 · 已停用';
+  document.querySelector('#save-employee').textContent = bound ? '保存员工资料' : '绑定本机';
   employeeForm.elements.name.value = employee?.name ?? '';
   employeeForm.elements.description.value = employee?.description ?? '';
-  employeeForm.elements.enabled.checked = employee?.enabled ?? true;
+  employeeForm.elements.enabled.checked = bound ? employee.enabled : true;
   executionForm.elements.workingDirectory.value = employee?.workingDirectory ?? '';
   const workspaces = document.querySelector('#workspaces');
   workspaces.replaceChildren();
@@ -89,8 +98,7 @@ stopButton.addEventListener('click', async () => {
   try {
     const result = await window.baijimuLocalApp.invoke('employeeStop', {});
     render(result);
-    document.querySelector('#login-result').hidden = true;
-    document.querySelector('#login-url').value = '';
+    document.querySelector('#account-status').textContent = '运行已停止，重新启用前可检查设备账号。';
     report('已停止接单并关闭数字员工的 Codex 进程。');
   } catch (error) {
     report(error instanceof Error ? error.message : String(error), true);
@@ -101,7 +109,8 @@ stopButton.addEventListener('click', async () => {
 
 employeeForm.addEventListener('submit', event => {
   event.preventDefault();
-  void operation(registered ? 'employeeUpdate' : 'employeeRegister', {
+  void operation(bound ? 'employeeUpdate' : 'employeeBind', {
+    ...(!bound && { confirmDevice: employeeForm.elements.confirmDevice.checked }),
     name: employeeForm.elements.name.value.trim(),
     description: employeeForm.elements.description.value.trim(),
     enabled: employeeForm.elements.enabled.checked,
@@ -111,7 +120,7 @@ employeeForm.addEventListener('submit', event => {
 executionForm.addEventListener('submit', event => {
   event.preventDefault();
   void operation('employeeConfigure', {
-    gitWorktree: isolated.checked,
+    gitWorktree: worktree.checked,
     workingDirectory: executionForm.elements.workingDirectory.value.trim(),
   }, render);
 });
@@ -128,31 +137,21 @@ authorizationForm.addEventListener('submit', event => {
 });
 
 function account(result) {
+  document.querySelector('#account-status').dataset.loaded = 'true';
   document.querySelector('#account-status').textContent = result.account
     ? `${result.account.email ?? result.account.type}${result.account.planType ? ` · ${result.account.planType}` : ''}`
     : '尚未登录';
 }
 
-function login(result) {
-  const url = new URL(result.authUrl);
-  if (url.protocol !== 'https:') throw new Error('登录服务返回了不安全的地址');
-  document.querySelector('#login-url').value = url.toString();
-  document.querySelector('#login-result').hidden = false;
-}
+document.querySelector('[data-operation="accountRead"]').addEventListener('click', () => {
+  void operation('accountRead', undefined, account);
+});
 
-document.querySelectorAll('[data-operation]').forEach(button => {
-  button.addEventListener('click', () => {
-    const name = button.dataset.operation;
-    const apply = name === 'accountRead' ? account : name === 'accountLogin' ? login
-      : name === 'employeeWorkspaces' ? result => {
-        workspaceChoices = result.workspaces;
-        workspacesLoaded = true;
-        return window.baijimuLocalApp.invoke('employeeState').then(render);
-      } : () => {
-        document.querySelector('#account-status').textContent = '已退出';
-        document.querySelector('#login-result').hidden = true;
-      };
-    void operation(name, undefined, apply);
+document.querySelector('[data-operation="employeeWorkspaces"]').addEventListener('click', () => {
+  void operation('employeeWorkspaces', undefined, result => {
+    workspaceChoices = result.workspaces;
+    workspacesLoaded = true;
+    return window.baijimuLocalApp.invoke('employeeState').then(render);
   });
 });
 

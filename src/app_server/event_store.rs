@@ -17,6 +17,7 @@ const STREAM_SUBSCRIBER_CAPACITY: usize = 1024;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ConnectorEvent {
+    workspace: u64,
     sequence: u64,
     received_at: String,
     method: String,
@@ -27,7 +28,7 @@ pub(crate) struct ConnectorEvent {
 struct EventState {
     sequence: u64,
     retained: VecDeque<ConnectorEvent>,
-    subscribers: Vec<SyncSender<ConnectorEvent>>,
+    subscribers: Vec<(u64, SyncSender<ConnectorEvent>)>,
 }
 
 /// A position in this process's notification stream: `{streamId}:{sequence}`.
@@ -94,9 +95,60 @@ impl ConnectorEvent {
     }
 }
 
+// thread/started can arrive before the caller sees the thread/start response.
+// Unassigned events stay private until the exact returned ID is committed.
+#[derive(Default)]
+struct PendingStarts {
+    count: usize,
+    events: VecDeque<(String, Value)>,
+}
+
+fn notification_thread(params: &Value) -> Option<&str> {
+    params
+        .get("threadId")
+        .or_else(|| params.pointer("/thread/id"))?
+        .as_str()
+        .filter(|id| !id.is_empty())
+}
+
+pub(crate) struct StartingThread<'a>(&'a EventStore);
+
+impl Drop for StartingThread<'_> {
+    fn drop(&mut self) {
+        let mut pending = self.0.starts.lock().unwrap_or_else(|e| e.into_inner());
+        pending.count -= 1;
+        if pending.count == 0 {
+            pending.events.clear();
+        }
+    }
+}
+impl StartingThread<'_> {
+    pub(crate) fn commit(
+        &self,
+        id: &str,
+        workspace: u64,
+        assign: impl FnOnce() -> Result<(), crate::HttpError>,
+    ) -> Result<(), crate::HttpError> {
+        // Serialize ownership publication with notification dispatch, so a
+        // later delta cannot overtake the startup events for this thread.
+        let mut pending = self.0.starts.lock().unwrap_or_else(|e| e.into_inner());
+        assign()?;
+        pending.events.retain(|(method, params)| {
+            if notification_thread(params) != Some(id) {
+                return true;
+            }
+            self.0.deliver(workspace, method, params.clone());
+            false
+        });
+        Ok(())
+    }
+}
+
 pub(crate) struct EventStore {
+    starts: Mutex<PendingStarts>,
     state: Mutex<EventState>,
     publisher: Option<EventPublisher>,
+    root: Option<std::path::PathBuf>,
     stream_id: String,
 }
 struct EventPublisher {
@@ -117,7 +169,34 @@ struct PublisherWorker {
     client: reqwest::blocking::Client,
 }
 impl EventStore {
+    pub(crate) fn begin_thread(&self) -> StartingThread<'_> {
+        self.starts.lock().unwrap_or_else(|e| e.into_inner()).count += 1;
+        StartingThread(self)
+    }
+
     pub(crate) fn push(&self, method: &str, params: Value) {
+        let workspace = if let Some(root) = &self.root {
+            let Some(id) = notification_thread(&params) else {
+                return;
+            };
+            let mut pending = self.starts.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(owner) = crate::worktrees::event_workspace(root, id) else {
+                if pending.count > 0 {
+                    if pending.events.len() == MAX_EVENTS {
+                        pending.events.pop_front();
+                    }
+                    pending.events.push_back((method.to_owned(), params));
+                }
+                return;
+            };
+            owner
+        } else {
+            0
+        };
+        self.deliver(workspace, method, params);
+    }
+
+    fn deliver(&self, workspace: u64, method: &str, params: Value) {
         if method == "turn/completed" {
             if let Some(thread_id) = params.get("threadId").and_then(Value::as_str) {
                 if let Err(error) = thread_state::mark_thread_unread(&connector_home(), thread_id) {
@@ -143,6 +222,7 @@ impl EventStore {
         .ok()
         .flatten();
         let event = ConnectorEvent {
+            workspace,
             sequence,
             received_at,
             method: method.to_string(),
@@ -152,9 +232,9 @@ impl EventStore {
         while state.retained.len() > MAX_EVENTS {
             state.retained.pop_front();
         }
-        state
-            .subscribers
-            .retain(|subscriber| subscriber.try_send(event.clone()).is_ok());
+        state.subscribers.retain(|(owner, subscriber)| {
+            *owner != workspace || subscriber.try_send(event.clone()).is_ok()
+        });
         drop(state);
         if let (Some(publisher), Some(domain_event)) = (&self.publisher, domain_event) {
             publisher.publish_domain(domain_event);
@@ -164,7 +244,15 @@ impl EventStore {
     /// Opens the live stream after `after`. Retained entries newer than the
     /// cursor are replayed first; a cursor from another process run or one
     /// that left the retention window yields a resync at the current tail.
+    #[cfg(test)]
     pub(crate) fn subscribe(&self, after: Option<&StreamCursor>) -> StreamSubscription {
+        self.subscribe_for(0, after)
+    }
+    pub(crate) fn subscribe_for(
+        &self,
+        workspace: u64,
+        after: Option<&StreamCursor>,
+    ) -> StreamSubscription {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let (sender, live) = mpsc::sync_channel(STREAM_SUBSCRIBER_CAPACITY);
         let current = StreamCursor {
@@ -185,7 +273,7 @@ impl EventStore {
                 let backlog = state
                     .retained
                     .iter()
-                    .filter(|event| event.sequence > after.sequence)
+                    .filter(|event| event.workspace == workspace && event.sequence > after.sequence)
                     .cloned()
                     .map(|event| event.into_entry(&self.stream_id))
                     .collect();
@@ -193,7 +281,7 @@ impl EventStore {
             }
             Some(_) => (Some(current), Vec::new()),
         };
-        state.subscribers.push(sender);
+        state.subscribers.push((workspace, sender));
         StreamSubscription {
             resync,
             backlog,
@@ -202,7 +290,11 @@ impl EventStore {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn recent(&self, body: &Value) -> Value {
+        self.recent_for(0, body)
+    }
+    pub(super) fn recent_for(&self, workspace: u64, body: &Value) -> Value {
         let after_sequence = body
             .get("afterSequence")
             .and_then(Value::as_u64)
@@ -216,7 +308,7 @@ impl EventStore {
         let events = state
             .retained
             .iter()
-            .filter(|event| event.sequence > after_sequence)
+            .filter(|event| event.workspace == workspace && event.sequence > after_sequence)
             .rev()
             .take(limit)
             .collect::<Vec<_>>()
@@ -320,16 +412,20 @@ impl EventStore {
     #[cfg(test)]
     pub(crate) fn in_memory() -> Self {
         Self {
+            starts: Mutex::default(),
             state: Mutex::new(EventState::default()),
             publisher: None,
+            root: None,
             stream_id: "test-stream".into(),
         }
     }
 
-    pub(super) fn new() -> Self {
+    pub(super) fn new(root: std::path::PathBuf) -> Self {
         Self {
+            starts: Mutex::default(),
             state: Mutex::new(EventState::default()),
             publisher: EventPublisher::from_env(),
+            root: Some(root),
             stream_id: random_event_id(),
         }
     }
@@ -423,6 +519,48 @@ mod stream_tests {
             .iter()
             .map(|entry| entry.cursor.sequence)
             .collect()
+    }
+
+    #[test]
+    fn startup_events_wait_for_their_own_assignment() {
+        let mut store = EventStore::in_memory();
+        store.root = Some(std::env::temp_dir().join(crate::random_event_id()));
+        let first = store.begin_thread();
+        let second = store.begin_thread();
+        let live = store.subscribe_for(1, None);
+        store.push("thread/started", json!({"thread":{"id":"A"}}));
+        store.push("thread/started", json!({"thread":{"id":"B"}}));
+        store.push("thread/started", json!({"thread":{"id":"personal"}}));
+        store.push("item/started", json!({"threadId":"A"}));
+        assert!(live.live.try_recv().is_err());
+        second.commit("B", 2, || Ok(())).unwrap();
+        assert!(live.live.try_recv().is_err());
+        first.commit("A", 1, || Ok(())).unwrap();
+        assert_eq!(live.live.try_recv().unwrap().method, "thread/started");
+        assert_eq!(live.live.try_recv().unwrap().method, "item/started");
+        assert!(live.live.try_recv().is_err());
+        drop((first, second));
+        assert!(store.starts.lock().unwrap().events.is_empty());
+        assert_eq!(store.summary().0, 3);
+    }
+
+    #[test]
+    fn stream_backlog_live_and_recent_respect_workspace() {
+        let store = EventStore::in_memory();
+        store.push("item/started", json!({"private":true}));
+        let other = store.subscribe_for(1, Some(&cursor("test-stream", 0)));
+        assert!(other.backlog.is_empty());
+        assert!(other.resync.is_none());
+        store.push("item/completed", json!({"private":true}));
+        assert!(other.live.try_recv().is_err());
+        assert_eq!(store.recent_for(1, &json!({}))["events"], json!([]));
+        assert_eq!(
+            store.recent_for(0, &json!({}))["events"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]
