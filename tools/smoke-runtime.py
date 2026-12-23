@@ -322,6 +322,18 @@ else:
                 ), configured
                 assert "model" not in json.loads((state / "employee.json").read_text())
                 task = created["data"]["result"]["thread"]["id"]
+                deadline = time.monotonic() + 4
+                while time.monotonic() < deadline:
+                    events = request("/invoke/recentEvents", {})[1]["data"]["events"]
+                    if any(
+                        e["method"] == "thread/started"
+                        and e["params"]["thread"]["id"] == task
+                        for e in events
+                    ):
+                        break
+                    time.sleep(0.05)
+                else:
+                    raise AssertionError("missing thread/started")
                 status, read = request("/invoke/readThread", {"threadId": task})
                 assert (
                     status == 200 and read["data"]["result"]["thread"]["id"] == task

@@ -401,6 +401,10 @@ impl CodexClient {
         Ok(session)
     }
 
+    pub(crate) fn begin_thread(&self) -> event_store::StartingThread<'_> {
+        self.events.begin_thread()
+    }
+
     pub(crate) fn recent_events(&self, workspace: u64, body: &Value) -> Value {
         self.events.recent_for(workspace, body)
     }

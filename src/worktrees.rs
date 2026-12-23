@@ -172,11 +172,7 @@ fn read_assignment(root: &Path, id: &str) -> Result<Assignment, HttpError> {
     }
     Ok(record)
 }
-pub(crate) fn event_workspace(root: &Path, params: &Value) -> Option<u64> {
-    let id = params
-        .get("threadId")
-        .or_else(|| params.pointer("/thread/id"))?
-        .as_str()?;
+pub(crate) fn event_workspace(root: &Path, id: &str) -> Option<u64> {
     let entry = read_assignment(root, id).ok()?;
     let employee = crate::employee::require(root).ok()?;
     entry.matches(&employee).then_some(entry.workspace)
@@ -267,6 +263,7 @@ pub(crate) fn invoke(
     if resume {
         body["params"]["cwd"] = json!(task);
     }
+    let starting = start.then(|| client.begin_thread());
     let result = crate::invoke::handle_invoke(path, &body, client, &scope)?;
     if start || resume {
         let thread = &result["result"]["thread"];
@@ -280,8 +277,8 @@ pub(crate) fn invoke(
             client.shutdown();
             return Err(conflict());
         }
-        if start {
-            scope.assign(returned, tree)?;
+        if let Some(starting) = starting {
+            starting.commit(returned, workspace, || scope.assign(returned, tree))?;
         }
     }
     Ok(result)
@@ -307,7 +304,7 @@ mod tests {
         scope.assign(id, None).unwrap();
         assert!(scope.owns(id));
         assert!(scope.assign(id, None).is_err());
-        assert_eq!(event_workspace(&dir, &json!({"threadId":id})), Some(1));
+        assert_eq!(event_workspace(&dir, id), Some(1));
         scope.workspace = 2;
         assert!(!scope.owns(id));
         scope.workspace = 1;
