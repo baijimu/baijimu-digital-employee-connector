@@ -84,3 +84,26 @@ pub(crate) fn fingerprint() -> Result<&'static str, HttpError> {
     }
     Ok(ID.get_or_init(|| format!("{:x}", hash.finalize())))
 }
+
+// Derive cwd independently from CODEX_HOME (which contains credentials).
+pub(crate) fn user_home() -> Result<String, HttpError> {
+    let home = crate::home_dir();
+    let invalid = || HttpError::new(409, "当前系统用户主目录无效或不可访问");
+    if !home.is_absolute() || !home.is_dir() {
+        return Err(invalid());
+    }
+    let canonical = home.canonicalize().map_err(|_| invalid())?;
+    if canonical.parent().is_none() {
+        return Err(invalid());
+    }
+    let text = canonical.to_str().ok_or_else(invalid)?;
+    #[cfg(windows)]
+    let text = text
+        .strip_prefix(r"\\?\")
+        .filter(|s| s.as_bytes().get(1) == Some(&b':'))
+        .unwrap_or(text);
+    if text.len() > 1024 || text.trim() != text || text.chars().any(char::is_control) {
+        return Err(invalid());
+    }
+    Ok(text.into())
+}

@@ -180,7 +180,7 @@ impl EventStore {
                 return;
             };
             let mut pending = self.starts.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(owner) = crate::worktrees::event_workspace(root, id) else {
+            let Some(owner) = crate::sessions::event_workspace(root, id) else {
                 if pending.count > 0 {
                     if pending.events.len() == MAX_EVENTS {
                         pending.events.pop_front();

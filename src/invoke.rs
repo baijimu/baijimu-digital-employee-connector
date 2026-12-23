@@ -2,7 +2,7 @@ use crate::*;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use crate::worktrees::Scope;
+use crate::sessions::Scope;
 pub(crate) fn handle_invoke(
     path: &str,
     body: &Value,
@@ -12,7 +12,6 @@ pub(crate) fn handle_invoke(
     match path {
         "/invoke/status" => Ok(client.status()),
         "/invoke/listThreads" | "/invoke/listSessions" => list_threads(body, client, scope),
-        "/invoke/listProjects" => list_projects(body, client, scope),
         "/invoke/searchThreads" => {
             if string_field(body, "searchTerm").is_none()
                 && body
@@ -225,120 +224,6 @@ fn list_thread_turns(body: &Value, client: &CodexClient) -> Result<Value, HttpEr
     crate::history::list_turns(&thread_id, params, |params| {
         client.request("thread/turns/list", params, timeout_ms(body))
     })
-}
-
-fn list_projects(
-    body: &Value,
-    client: &CodexClient,
-    scope: &Scope<'_>,
-) -> Result<Value, HttpError> {
-    let mut projects = Map::new();
-    upsert_project(&mut projects, scope.source()?, "employee", Map::new());
-    read_thread_projects(body, client, scope, &mut projects)?;
-    let search_term = string_param(body, "searchTerm")
-        .unwrap_or_default()
-        .to_lowercase();
-    let exists_only = bool_param(body, "existsOnly", false);
-    let items = projects
-        .into_values()
-        .filter(|project| {
-            if exists_only && project.get("exists").and_then(Value::as_bool) != Some(true) {
-                return false;
-            }
-            if search_term.is_empty() {
-                return true;
-            }
-            project
-                .get("title")
-                .and_then(Value::as_str)
-                .is_some_and(|value| value.to_lowercase().contains(&search_term))
-                || project
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .is_some_and(|value| value.to_lowercase().contains(&search_term))
-        })
-        .collect::<Vec<_>>();
-    let total = items.len();
-    let cursor = usize_param(body, "cursor", 0);
-    let limit = usize_param(body, "limit", DEFAULT_PROJECT_LIMIT).clamp(1, 500);
-    let page = items
-        .into_iter()
-        .skip(cursor)
-        .take(limit)
-        .collect::<Vec<_>>();
-    let next_cursor = if cursor + limit < total {
-        Value::String((cursor + limit).to_string())
-    } else {
-        Value::Null
-    };
-    Ok(
-        json!({"result": {"projects": page, "items": page, "total": total, "nextCursor": next_cursor}}),
-    )
-}
-
-fn read_thread_projects(
-    body: &Value,
-    client: &CodexClient,
-    scope: &Scope<'_>,
-    projects: &mut Map<String, Value>,
-) -> Result<(), HttpError> {
-    if !bool_param(body, "includeThreadStats", true) {
-        return Ok(());
-    }
-    let mut cursor = body
-        .get("threadCursor")
-        .or_else(|| body.pointer("/params/threadCursor"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let max_pages =
-        usize_param(body, "maxThreadPages", DEFAULT_PROJECT_THREAD_MAX_PAGES).clamp(1, 500);
-    let limit =
-        usize_param(body, "threadPageLimit", DEFAULT_PROJECT_THREAD_PAGE_LIMIT).clamp(1, 100);
-    let mut unique_threads = Vec::new();
-    let mut thread_indexes = HashMap::new();
-    for _ in 0..max_pages {
-        let mut params = json!({
-            "cursor": cursor,
-            "limit": limit,
-            "sortKey": string_param(body, "sortKey").unwrap_or_else(|| DEFAULT_THREAD_SORT_KEY.to_string()),
-            "sortDirection": string_param(body, "sortDirection").unwrap_or_else(|| DEFAULT_THREAD_SORT_DIRECTION.to_string()),
-        });
-        for key in ["archived", "useStateDbOnly"] {
-            if let Some(value) = body
-                .get(key)
-                .or_else(|| body.pointer(&format!("/params/{key}")))
-                .cloned()
-            {
-                params[key] = value;
-            }
-        }
-        let result = client.request("thread/list", params, timeout_ms(body))?;
-        let mut threads = result
-            .get("data")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .map(normalize_thread_list_item)
-            .collect::<Vec<_>>();
-        let page_was_empty = threads.is_empty();
-        threads.retain(|t| logical_thread_id(t).is_some_and(|id| scope.owns(id)));
-        merge_unique_threads(&mut unique_threads, &mut thread_indexes, threads);
-        cursor = result.get("nextCursor").cloned().unwrap_or(Value::Null);
-        if cursor.is_null() || page_was_empty {
-            break;
-        }
-    }
-    for thread in &unique_threads {
-        let project = upsert_project(projects, scope.source()?, "threads", Map::new());
-        project["sessionCount"] = json!(project["sessionCount"].as_u64().unwrap_or_default() + 1);
-        if let Some(timestamp) = thread_timestamp(thread) {
-            if project["lastActiveAt"].is_null() {
-                project["lastActiveAt"] = timestamp;
-            }
-        }
-    }
-    Ok(())
 }
 
 fn merge_params(body: &Value, keys: &[&str]) -> Value {
@@ -562,65 +447,6 @@ fn string_param(body: &Value, key: &str) -> Option<String> {
         .or_else(|| body.pointer(&format!("/params/{key}")))
         .and_then(Value::as_str)
         .map(str::to_string)
-}
-
-fn bool_param(body: &Value, key: &str, default: bool) -> bool {
-    body.get(key)
-        .or_else(|| body.pointer(&format!("/params/{key}")))
-        .and_then(Value::as_bool)
-        .unwrap_or(default)
-}
-
-fn usize_param(body: &Value, key: &str, default: usize) -> usize {
-    body.get(key)
-        .or_else(|| body.pointer(&format!("/params/{key}")))
-        .and_then(Value::as_u64)
-        .map(|value| value as usize)
-        .unwrap_or(default)
-}
-
-fn upsert_project<'a>(
-    projects: &'a mut Map<String, Value>,
-    path: &str,
-    source: &str,
-    fields: Map<String, Value>,
-) -> &'a mut Value {
-    let title = Path::new(path)
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or(path)
-        .to_string();
-    let project = projects.entry(path.to_string()).or_insert_with(|| {
-        json!({
-            "id": path,
-            "path": path,
-            "cwd": path,
-            "title": title,
-            "exists": Path::new(path).exists(),
-            "pinned": false,
-            "active": false,
-            "trustLevel": null,
-            "projectId": null,
-            "projectName": null,
-            "rootPaths": [path],
-            "sessionCount": 0,
-            "lastActiveAt": null,
-            "gitBranch": null,
-            "gitOriginUrl": null,
-            "sources": [],
-        })
-    });
-    if let Some(sources) = project.get_mut("sources").and_then(Value::as_array_mut) {
-        if !sources.iter().any(|value| value.as_str() == Some(source)) {
-            sources.push(Value::String(source.to_string()));
-        }
-    }
-    if let Some(map) = project.as_object_mut() {
-        for (key, value) in fields {
-            map.insert(key, value);
-        }
-    }
-    project
 }
 
 fn thread_timestamp(thread: &Value) -> Option<Value> {

@@ -1,5 +1,5 @@
 //! Local directory policy stays local; the platform supplies AgentConfig unchanged.
-use crate::{employee::Employee, HttpError};
+use crate::HttpError;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -36,12 +36,7 @@ fn input_schema(path: &str) -> Result<InputSchema, HttpError> {
     Ok(schema)
 }
 
-pub(crate) fn profile(employee: &Employee) -> Value {
-    json!({"name":employee.name,"description":employee.description,"runtime":"codex",
-        "workingDirectory":employee.working_directory})
-}
-
-pub(crate) fn parameters(path: &str, body: Value, employee: &Employee) -> Result<Value, HttpError> {
+pub(crate) fn parameters(path: &str, body: Value, home: &str) -> Result<Value, HttpError> {
     let schema = input_schema(path)?;
     let source = body
         .as_object()
@@ -69,11 +64,10 @@ pub(crate) fn parameters(path: &str, body: Value, employee: &Employee) -> Result
         }
     }
     for value in [source.get("cwd"), params.get("cwd")].into_iter().flatten() {
-        if value.as_str() != employee.working_directory.as_deref() {
-            return Err(HttpError::new(
-                409,
-                "cwd 与本地员工工作目录不一致，请重新选择员工",
-            ));
+        if !matches!(path, "/invoke/resumeThread" | "/invoke/startTurn")
+            && value.as_str() != Some(home)
+        {
+            return Err(HttpError::new(409, "新会话和目录查询只接受设备用户主目录"));
         }
     }
     if let Some(mode) = params.get("collaborationMode") {
@@ -90,7 +84,7 @@ pub(crate) fn parameters(path: &str, body: Value, employee: &Employee) -> Result
         }
     }
     {
-        // Resolve the manifest's two ID locations once, before worktree
+        // Resolve the manifest's two ID locations once, before session
         // authorization. Top-level values take precedence, as in merge_params.
         if let Some(Value::Object(mut nested)) = body.remove("params") {
             for key in ["threadId", "turnId"] {
@@ -103,21 +97,12 @@ pub(crate) fn parameters(path: &str, body: Value, employee: &Employee) -> Result
     }
     if path == "/invoke/prepareProject"
         && (body.get("type").and_then(Value::as_str) != Some("LOCAL_DIRECTORY")
-            || body.get("directory").and_then(Value::as_str)
-                != employee.working_directory.as_deref())
+            || body.get("directory").and_then(Value::as_str) != Some(home))
     {
-        return Err(HttpError::new(403, "远端只能使用员工在本地配置的工作目录"));
+        return Err(HttpError::new(403, "远端只能确认本机用户主目录"));
     }
-    if matches!(path, "/invoke/startThread" | "/invoke/startTurn") {
-        body.insert("cwd".into(), json!(employee.working_directory));
-    }
-    if path == "/invoke/resumeThread" {
-        let mut params = body
-            .remove("params")
-            .and_then(|p| p.as_object().cloned())
-            .unwrap_or_default();
-        params.insert("cwd".into(), json!(employee.working_directory));
-        body.insert("params".into(), Value::Object(params));
+    if path == "/invoke/startThread" {
+        body.insert("cwd".into(), json!(home));
     }
     Ok(Value::Object(body))
 }
@@ -139,11 +124,6 @@ struct CollaborationSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn employee() -> Employee {
-        let mut employee = Employee::registered("员工".into(), "".into(), true).unwrap();
-        employee.working_directory = Some("/configured".into());
-        employee
-    }
     #[test]
     fn steering_uses_one_identity_for_authorization_and_dispatch() {
         for input in [
@@ -152,14 +132,14 @@ mod tests {
             json!({"turnId":"u","params":{"threadId":"t"},"input":"next"}),
             json!({"threadId":"t","turnId":"u","params":{"threadId":"other","turnId":"other"},"input":"next"}),
         ] {
-            let body = parameters("/invoke/steerTurn", input, &employee()).unwrap();
+            let body = parameters("/invoke/steerTurn", input, "/configured").unwrap();
             assert_eq!(
                 body,
                 json!({"threadId":"t","turnId":"u","params":{},"input":"next"})
             );
         }
         let invalid = json!({"threadId":"","params":{"threadId":"t"},"input":"next"});
-        let body = parameters("/invoke/steerTurn", invalid, &employee()).unwrap();
+        let body = parameters("/invoke/steerTurn", invalid, "/configured").unwrap();
         assert_eq!(body["threadId"], "");
         assert!(body.pointer("/params/threadId").is_none());
     }
@@ -167,21 +147,18 @@ mod tests {
     #[test]
     fn agent_config_is_preserved_and_never_supplied_from_local_state() {
         let body = json!({"threadId":"thread","input":"task","model":"platform-model","params":{"collaborationMode":{"mode":"default","settings":{"model":"platform-model","developer_instructions":"Platform Agent instructions"}}}});
-        let result = parameters("/invoke/startTurn", body.clone(), &employee()).unwrap();
+        let result = parameters("/invoke/startTurn", body.clone(), "/configured").unwrap();
         assert_eq!(result["model"], body["model"]);
         assert_eq!(result["params"], body["params"]);
-        assert_eq!(result["cwd"], "/configured");
+        assert!(result.get("cwd").is_none());
         let start = parameters(
             "/invoke/startThread",
             json!({"params":{"model":"platform-model","cwd":"/configured"}}),
-            &employee(),
+            "/configured",
         )
         .unwrap();
         assert_eq!(start["params"]["model"], "platform-model");
         assert!(start["params"].get("developerInstructions").is_none());
-        let serialized = serde_json::to_value(employee()).unwrap();
-        assert!(serialized.get("model").is_none());
-        assert!(serialized.get("instructions").is_none());
     }
     #[test]
     fn remote_cannot_change_local_settings_or_use_raw_rpc() {
@@ -191,10 +168,10 @@ mod tests {
             json!({"params":{"sandbox":"danger-full-access"}}),
             json!({"params":{"approvalPolicy":"never"}}),
         ] {
-            assert!(parameters("/invoke/startThread", body, &employee()).is_err());
+            assert!(parameters("/invoke/startThread", body, "/configured").is_err());
         }
         assert_eq!(
-            parameters("/invoke/request", json!({}), &employee())
+            parameters("/invoke/request", json!({}), "/configured")
                 .unwrap_err()
                 .status,
             404
@@ -202,19 +179,19 @@ mod tests {
         assert!(parameters(
             "/invoke/prepareProject",
             json!({"type":"NEW_LOCAL_DIRECTORY","parent":"/tmp","name":"other"}),
-            &employee()
+            "/configured"
         )
         .is_err());
         assert!(parameters(
             "/invoke/prepareProject",
             json!({"type":"LOCAL_DIRECTORY","directory":"/other"}),
-            &employee()
+            "/configured"
         )
         .is_err());
         parameters(
             "/invoke/prepareProject",
             json!({"type":"LOCAL_DIRECTORY","directory":"/configured"}),
-            &employee(),
+            "/configured",
         )
         .unwrap();
     }

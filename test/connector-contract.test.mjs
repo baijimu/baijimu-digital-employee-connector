@@ -27,9 +27,9 @@ test('emergency stop is local and workspace isolation is never a remote override
   }
 });
 
-test('binding needs a local operation and device login is read-only', () => {
+test('device consent needs a local operation and device login is read-only', () => {
   const operations = manifest.management.operations;
-  assert.deepEqual(operations.employeeBind, {method: 'POST', path: '/management/employee/bind'});
+  assert.deepEqual(operations.employeeEnable, {method: 'POST', path: '/management/employee/enable'});
   assert.deepEqual(Object.keys(operations).filter(k => k.startsWith('account')), ['accountRead']);
   assert(!manifest.methods.some(m => /bind|account|login|logout/i.test(m.name)));
 });

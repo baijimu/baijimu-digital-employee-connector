@@ -1,136 +1,117 @@
-//! The connector owns its single employee. Remote requests never mutate this file.
+//! Device identity and method permissions come from Bridge. This local switch
+//! records consent for the device environment, never workspace grants.
 use crate::HttpError;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, fs, io::Write, path::Path};
+use std::{fs, io::Write, path::Path};
 
-const SCHEMA_VERSION: &str = "2.0.0";
+const FILE: &str = "device-access.json";
+const VERSION: &str = "1.0.0";
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Employee {
-    pub schema_version: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    device: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    binding: Option<String>,
-    pub name: String,
-    pub description: String,
+pub(crate) struct Access {
+    schema_version: String,
+    environment: String,
+    pub session_namespace: String,
     pub enabled: bool,
-    pub working_directory: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub git_worktree: bool,
-    pub authorized_workspace_ids: BTreeSet<u64>,
 }
 
-impl Employee {
-    pub fn registered(name: String, description: String, enabled: bool) -> Result<Self, HttpError> {
-        let employee = Self {
-            schema_version: SCHEMA_VERSION.into(),
-            device: Some(crate::device::fingerprint()?.into()),
-            binding: Some(format!("{:032x}", rand::random::<u128>())),
-            name,
-            description,
-            enabled,
-            working_directory: None,
-            git_worktree: false,
-            authorized_workspace_ids: BTreeSet::new(),
-        };
-        employee.validate()?;
-        Ok(employee)
-    }
+fn hex(value: &str, len: usize) -> bool {
+    value.len() == len && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
 
+impl Access {
     fn validate(&self) -> Result<(), HttpError> {
-        let version = semver::Version::parse(&self.schema_version)
-            .map_err(|_| HttpError::internal("员工配置版本无效"))?;
-        let hex = |s: &String, len| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
-        let valid = match version.to_string().as_str() {
-            "1.0.0" => self.device.is_none() && self.binding.is_none(),
-            SCHEMA_VERSION => {
-                self.device.as_ref().is_some_and(|v| hex(v, 64))
-                    && self.binding.as_ref().is_some_and(|v| hex(v, 32))
-            }
-            _ => false,
-        };
-        if !valid {
-            return Err(HttpError::internal("不支持此员工配置版本"));
-        }
-        if self.name.trim().is_empty()
-            || self.name.len() > 200
-            || self.description.len() > 4000
-            || self.authorized_workspace_ids.contains(&0)
+        if self.schema_version != VERSION
+            || !hex(&self.environment, 64)
+            || !hex(&self.session_namespace, 32)
         {
-            return Err(HttpError::new(400, "员工资料或授权配置无效"));
-        }
-        if self
-            .working_directory
-            .as_ref()
-            .is_some_and(|cwd| !Path::new(cwd).is_absolute())
-        {
-            return Err(HttpError::new(400, "员工执行配置无效"));
+            return Err(HttpError::internal("本机启用记录无效"));
         }
         Ok(())
     }
-
-    pub fn binding(&self) -> Result<&str, HttpError> {
-        if self.device.as_deref() == Some(crate::device::fingerprint()?) {
-            if let Some(id) = &self.binding {
-                return Ok(id);
-            }
-        }
-        Err(HttpError::coded(
-            403,
-            "请在本机确认专用设备绑定并重新授权工作区",
-            "DEVICE_BINDING_REQUIRED",
-            serde_json::json!({}),
-        ))
-    }
-
-    pub fn authorize(&self, workspace: u64) -> Result<(), HttpError> {
-        self.binding()?;
-        if !self.enabled || !self.authorized_workspace_ids.contains(&workspace) {
+    pub fn check_enabled(&self, client: &crate::CodexClient) -> Result<(), HttpError> {
+        if !self.enabled || client.is_retired() {
             return Err(HttpError::coded(
                 403,
-                "员工已停用或未授权此工作区",
+                "本机已暂停接单",
                 "EMPLOYEE_ACCESS_DENIED",
                 serde_json::json!({}),
             ));
         }
-        if self.working_directory.is_none() {
-            return Err(HttpError::coded(
-                409,
-                "请先在本地管理界面完成员工执行配置",
-                "EMPLOYEE_NOT_CONFIGURED",
-                serde_json::json!({}),
-            ));
-        }
         Ok(())
     }
 }
 
-pub(crate) fn load(directory: &Path) -> Result<Option<Employee>, HttpError> {
-    let bytes = match fs::read(directory.join("employee.json")) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(HttpError::internal(format!("读取员工配置失败: {error}"))),
-    };
-    let employee: Employee = serde_json::from_slice(&bytes)
-        .map_err(|_| HttpError::internal("员工配置损坏，请在本地修复配置文件"))?;
-    employee.validate()?;
-    Ok(Some(employee))
+fn read(path: &Path) -> Result<Option<Vec<u8>>, HttpError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(HttpError::internal(format!("读取本机启用状态失败: {e}"))),
+    }
 }
 
-pub(crate) fn require(directory: &Path) -> Result<Employee, HttpError> {
-    load(directory)?.ok_or_else(|| {
+pub(crate) fn load(root: &Path) -> Result<Option<Access>, HttpError> {
+    let Some(bytes) = read(&root.join(FILE))? else {
+        return Ok(None);
+    };
+    let access: Access =
+        serde_json::from_slice(&bytes).map_err(|_| HttpError::internal("本机启用记录损坏"))?;
+    access.validate()?;
+    Ok((access.environment == crate::device::fingerprint()?).then_some(access))
+}
+
+pub(crate) fn require(root: &Path) -> Result<Access, HttpError> {
+    load(root)?.ok_or_else(|| {
         HttpError::coded(
             403,
-            "员工尚未在本地注册",
-            "EMPLOYEE_NOT_REGISTERED",
+            "请先在设备上确认启用",
+            "DEVICE_CONSENT_REQUIRED",
             serde_json::json!({}),
         )
     })
 }
 
-pub(crate) fn save(directory: &Path, employee: &Employee) -> Result<(), HttpError> {
+// v5 session records refer to the former binding. Carry forward that opaque
+// namespace only on the original device, never the directory or old grants.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Previous {
+    schema_version: String,
+    device: Option<String>,
+    binding: Option<String>,
+}
+pub(crate) fn confirm(root: &Path) -> Result<Access, HttpError> {
+    let environment = crate::device::fingerprint()?;
+    let previous = if read(&root.join(FILE))?.is_none() {
+        read(&root.join("employee.json"))?
+            .map(|data| {
+                serde_json::from_slice::<Previous>(&data)
+                    .map_err(|_| HttpError::internal("旧员工记录损坏，请检查原始文件"))
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let session_namespace = match previous {
+        Some(old)
+            if old.schema_version == "2.0.0" && old.device.as_deref() == Some(environment) =>
+        {
+            old.binding
+                .filter(|id| hex(id, 32))
+                .ok_or_else(|| HttpError::internal("旧会话归属记录无效"))?
+        }
+        _ => format!("{:032x}", rand::random::<u128>()),
+    };
+    Ok(Access {
+        schema_version: VERSION.into(),
+        environment: environment.into(),
+        session_namespace,
+        enabled: true,
+    })
+}
+
+pub(crate) fn save(directory: &Path, employee: &Access) -> Result<(), HttpError> {
     employee.validate()?;
     let bytes = serde_json::to_vec_pretty(employee)
         .map_err(|error| HttpError::internal(error.to_string()))?;
@@ -158,7 +139,7 @@ pub(crate) fn save(directory: &Path, employee: &Employee) -> Result<(), HttpErro
             file.write_all(&bytes)?;
             file.sync_all()?;
         }
-        fs::rename(&temporary, directory.join("employee.json"))?;
+        fs::rename(&temporary, directory.join(FILE))?;
         #[cfg(unix)]
         fs::File::open(directory)?.sync_all()?;
         Ok(())
@@ -166,7 +147,7 @@ pub(crate) fn save(directory: &Path, employee: &Employee) -> Result<(), HttpErro
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
     }
-    result.map_err(|error| HttpError::internal(format!("保存员工配置失败: {error}")))
+    result.map_err(|error| HttpError::internal(format!("保存启用记录失败: {error}")))
 }
 
 #[cfg(test)]
