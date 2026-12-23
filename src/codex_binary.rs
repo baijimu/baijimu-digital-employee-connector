@@ -114,18 +114,14 @@ impl fmt::Display for CommandError {
 
 impl std::error::Error for CommandError {}
 
-pub fn inspect(runtime: &std::path::Path) -> Result<CliInspection, CommandError> {
-    inspect_command(&command(), runtime)
+pub fn inspect() -> Result<CliInspection, CommandError> {
+    inspect_command(&command())
 }
 
-fn inspect_command(
-    command: &str,
-    runtime: &std::path::Path,
-) -> Result<CliInspection, CommandError> {
-    let version_output =
-        command_output(runtime, command, &["--version"]).map_err(|error| CommandError {
-            reason: format!("执行 codex --version 失败：{error}"),
-        })?;
+fn inspect_command(command: &str) -> Result<CliInspection, CommandError> {
+    let version_output = command_output(command, &["--version"]).map_err(|error| CommandError {
+        reason: format!("执行 codex --version 失败：{error}"),
+    })?;
     if !version_output.status.success() {
         return Err(CommandError {
             reason: format!("codex --version 退出状态为 {}", version_output.status),
@@ -140,7 +136,7 @@ fn inspect_command(
     let version =
         Some(if stdout.is_empty() { stderr } else { stdout }).filter(|value| !value.is_empty());
 
-    match command_output(runtime, command, &["app-server", "--help"]) {
+    match command_output(command, &["app-server", "--help"]) {
         Ok(output) if output.status.success() => Ok(CliInspection {
             version,
             app_server_supported: true,
@@ -159,17 +155,13 @@ fn inspect_command(
     }
 }
 
-fn command_output(
-    runtime: &std::path::Path,
-    command: &str,
-    arguments: &[&str],
-) -> io::Result<std::process::Output> {
+fn command_output(command: &str, arguments: &[&str]) -> io::Result<std::process::Output> {
     const MAX_ATTEMPTS: usize = 5;
     for attempt in 1..=MAX_ATTEMPTS {
         let mut child = Command::new(command);
-        crate::child_process::private_environment(&mut child, runtime)?;
+        crate::child_process::device_command(&mut child);
         match child
-            .env("CODEX_HOME", runtime.join("codex"))
+            .current_dir(crate::home_dir())
             .args(arguments)
             .output()
         {
@@ -245,11 +237,7 @@ mod tests {
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 1.2.3'; exit 0; fi\nif [ \"$1\" = \"app-server\" ] && [ \"$2\" = \"--help\" ]; then exit 0; fi\nif [ \"$1\" = \"app-server\" ] && [ \"$2\" = \"proxy\" ] && [ \"$3\" = \"--help\" ]; then exit 0; fi\nif [ \"$1\" = \"app-server\" ] && [ \"$2\" = \"daemon\" ] && [ \"$3\" = \"--help\" ]; then exit 0; fi\nexit 2\n",
         );
 
-        let inspection = inspect_command(
-            command.to_str().expect("utf8 path"),
-            command.parent().unwrap(),
-        )
-        .expect("inspect");
+        let inspection = inspect_command(command.to_str().expect("utf8 path")).expect("inspect");
 
         assert_eq!(inspection.version.as_deref(), Some("codex-cli 1.2.3"));
         assert!(inspection.app_server_supported);
@@ -289,11 +277,7 @@ mod tests {
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 1.2.3'; exit 0; fi\nexit 3\n",
         );
 
-        let inspection = inspect_command(
-            command.to_str().expect("utf8 path"),
-            command.parent().unwrap(),
-        )
-        .expect("inspect");
+        let inspection = inspect_command(command.to_str().expect("utf8 path")).expect("inspect");
 
         assert!(!inspection.app_server_supported);
         assert!(inspection
@@ -307,7 +291,7 @@ mod tests {
     fn unavailable_command_error_names_the_path_contract() {
         let dir = std::env::temp_dir().join(format!("missing-{:016x}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir).unwrap();
-        let error = inspect_command("baijimu-codex-command-that-does-not-exist", &dir)
+        let error = inspect_command("baijimu-codex-command-that-does-not-exist")
             .expect_err("missing command must fail");
 
         std::fs::remove_dir_all(dir).unwrap();

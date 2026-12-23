@@ -11,37 +11,40 @@
   <main>
     <div id="notice" role="status" aria-live="polite">正在读取员工配置…</div>
     <section aria-labelledby="employee-title">
-      <div class="section-heading"><h2 id="employee-title">员工资料</h2><span id="registration-status">未读取</span></div>
+      <div class="section-heading"><h2 id="employee-title">专用设备绑定</h2><span id="registration-status">未读取</span></div>
       <div id="safety" hidden>
         <button id="employee-stop" type="button">停止接单并终止执行</button>
         <p>立即关闭数字员工的 Codex 进程。已写入的文件保留，未完成的操作可能中断。重新启用后才能接单。</p>
       </div>
+      <p>一台设备绑定一个数字员工。任务使用当前系统账号的 Codex 登录、配置、工具和访问权限。请只绑定专用设备，并仅授权可信工作区。</p>
+      <p id="device-home"></p>
+      <p id="migration" hidden>原员工资料和目录已保留。请确认绑定并重新授权工作区。旧登录和历史保留在原位置，不会自动导入。</p>
       <form id="employee-form">
         <fieldset id="employee-fields" disabled>
           <label>员工名称<input name="name" required maxlength="128" autocomplete="off"></label>
           <label>简介<textarea name="description" maxlength="2048" rows="3"></textarea></label>
           <label class="checkbox"><input name="enabled" type="checkbox" checked>允许已授权工作区调用（取消勾选只停止接单）</label>
-          <button type="submit" id="save-employee">注册员工</button>
+          <label class="checkbox" id="consent"><input type="checkbox" name="confirmDevice" required>我确认将这台设备专用于数字员工，允许任务使用本机账号环境，包括可访问的文件和凭据。</label>
+          <button type="submit" id="save-employee">绑定本机</button>
         </fieldset>
       </form>
     </section>
     <section aria-labelledby="account-title">
-      <h2 id="account-title">Codex 账号</h2>
-      <p>数字员工单独登录。私有进程使用独立用户目录，不继承个人账号密钥和 SSH 代理。仍与您共用操作系统用户，请勿授予不可信的工作区。</p>
-      <p id="account-status">尚未读取账号</p>
-      <div class="actions"><button type="button" data-operation="accountRead">读取账号</button><button type="button" data-operation="accountLogin">登录 ChatGPT</button><button type="button" data-operation="accountLogout">退出账号</button></div>
-      <div id="login-result" hidden><label>登录地址<input id="login-url" readonly></label><p>复制地址到本机浏览器完成登录，然后读取账号。</p></div>
+      <h2 id="account-title">设备 Codex 账号</h2>
+      <p>请在设备上使用 codex login 管理登录。切换账号前请先停止执行。</p>
+      <p id="account-status">绑定后可检查当前账号。</p>
+      <button type="button" data-operation="accountRead" disabled>检查设备账号</button>
     </section>
     <section aria-labelledby="execution-title">
       <h2 id="execution-title">本地工作目录</h2>
-      <p>在同一台电脑开发时，建议启用独立工作树。切换目录或模式前，请先停止执行。</p>
+      <p>默认直接使用本机目录。并行修改同一仓库时可按需分配 Git 工作树。更换目录或工作树设置前，请先停止执行。</p>
       <form id="execution-form">
         <fieldset id="execution-fields" disabled>
           <label>工作目录<input name="workingDirectory" required autocomplete="off" placeholder="选择这台电脑上的绝对路径"></label>
           <label class="checkbox"><input type="checkbox" name="gitWorktree">每个新会话使用独立 Git 工作树</label>
           <p id="directory-info"></p>
           <p id="task-root" hidden></p>
-          <button type="submit">保存目录和协作模式</button>
+          <button type="submit">保存目录设置</button>
         </fieldset>
       </form>
     </section>

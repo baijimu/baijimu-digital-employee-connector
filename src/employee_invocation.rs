@@ -89,7 +89,7 @@ pub(crate) fn parameters(path: &str, body: Value, employee: &Employee) -> Result
             return Err(HttpError::new(400, "请求中的 AgentConfig 模型不一致"));
         }
     }
-    if path == "/invoke/steerTurn" {
+    {
         // Resolve the manifest's two ID locations once, before worktree
         // authorization. Top-level values take precedence, as in merge_params.
         if let Some(Value::Object(mut nested)) = body.remove("params") {
@@ -112,7 +112,10 @@ pub(crate) fn parameters(path: &str, body: Value, employee: &Employee) -> Result
         body.insert("cwd".into(), json!(employee.working_directory));
     }
     if path == "/invoke/resumeThread" {
-        let mut params = params;
+        let mut params = body
+            .remove("params")
+            .and_then(|p| p.as_object().cloned())
+            .unwrap_or_default();
         params.insert("cwd".into(), json!(employee.working_directory));
         body.insert("params".into(), Value::Object(params));
     }

@@ -2,23 +2,17 @@ use crate::*;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct StateProjectRoot {
-    pub(crate) path: String,
-    pub(crate) project_id: Option<String>,
-    pub(crate) project_name: Option<String>,
-    pub(crate) root_paths: Vec<String>,
-}
-
+use crate::worktrees::Scope;
 pub(crate) fn handle_invoke(
     path: &str,
     body: &Value,
     client: &CodexClient,
+    scope: &Scope<'_>,
 ) -> Result<Value, HttpError> {
     match path {
         "/invoke/status" => Ok(client.status()),
-        "/invoke/listThreads" | "/invoke/listSessions" => list_threads(body, client),
-        "/invoke/listProjects" => list_projects(body, client),
+        "/invoke/listThreads" | "/invoke/listSessions" => list_threads(body, client, scope),
+        "/invoke/listProjects" => list_projects(body, client, scope),
         "/invoke/searchThreads" => {
             if string_field(body, "searchTerm").is_none()
                 && body
@@ -41,7 +35,7 @@ pub(crate) fn handle_invoke(
                 ],
             );
             Ok(json!({
-                "result": request_unique_threads(client, "thread/search", params, timeout_ms(body))?
+                "result": request_unique_threads(client,scope, "thread/search", params, timeout_ms(body))?
             }))
         }
         "/invoke/readThread" => {
@@ -137,7 +131,7 @@ pub(crate) fn handle_invoke(
             }
             Ok(json!({
                 "result": client.request("turn/start", params, timeout_ms(body))?,
-                "recentEvents": client.recent_events(&json!({"limit": 50})),
+                "recentEvents": client.recent_events(scope.workspace,&json!({"limit": 50})),
             }))
         }
         "/invoke/steerTurn" => {
@@ -153,7 +147,7 @@ pub(crate) fn handle_invoke(
             params["input"] = normalize_input(input);
             Ok(json!({
                 "result": client.request("turn/steer", params, timeout_ms(body))?,
-                "recentEvents": client.recent_events(&json!({"limit": 50})),
+                "recentEvents": client.recent_events(scope.workspace,&json!({"limit": 50})),
             }))
         }
         "/invoke/interruptTurn" => {
@@ -165,7 +159,7 @@ pub(crate) fn handle_invoke(
             }
             Ok(json!({
                 "result": client.request("turn/interrupt", params, timeout_ms(body))?,
-                "recentEvents": client.recent_events(&json!({"limit": 50})),
+                "recentEvents": client.recent_events(scope.workspace,&json!({"limit": 50})),
             }))
         }
         "/invoke/respondToRequest" => {
@@ -178,12 +172,12 @@ pub(crate) fn handle_invoke(
                 .ok_or_else(|| HttpError::new(400, "threadId required"))?;
             Ok(json!({"result":client.pending_server_requests(&thread)?}))
         }
-        "/invoke/recentEvents" => Ok(client.recent_events(body)),
+        "/invoke/recentEvents" => Ok(client.recent_events(scope.workspace, body)),
         _ => Err(HttpError::new(404, format!("unknown invoke path: {path}"))),
     }
 }
 
-fn list_threads(body: &Value, client: &CodexClient) -> Result<Value, HttpError> {
+fn list_threads(body: &Value, client: &CodexClient, scope: &Scope<'_>) -> Result<Value, HttpError> {
     let mut params = merge_params(
         body,
         &[
@@ -205,7 +199,8 @@ fn list_threads(body: &Value, client: &CodexClient) -> Result<Value, HttpError> 
     if params.get("sortDirection").is_none() {
         params["sortDirection"] = Value::String(DEFAULT_THREAD_SORT_DIRECTION.to_string());
     }
-    let mut result = request_unique_threads(client, "thread/list", params, timeout_ms(body))?;
+    let mut result =
+        request_unique_threads(client, scope, "thread/list", params, timeout_ms(body))?;
     if let Some(data) = result.get_mut("data").and_then(Value::as_array_mut) {
         client.refresh_active_home();
         thread_state::enrich_thread_list(client.state_dir(), &client.active_codex_home(), data)
@@ -232,64 +227,19 @@ fn list_thread_turns(body: &Value, client: &CodexClient) -> Result<Value, HttpEr
     })
 }
 
-fn list_projects(body: &Value, client: &CodexClient) -> Result<Value, HttpError> {
-    client.refresh_active_home();
-    let home = client.active_codex_home();
-    let global_state = read_json_file(&home.join(".codex-global-state.json"));
-    let configured = parse_codex_project_config(&home.join("config.toml"));
+fn list_projects(
+    body: &Value,
+    client: &CodexClient,
+    scope: &Scope<'_>,
+) -> Result<Value, HttpError> {
     let mut projects = Map::new();
-    let mut saved_roots = resolve_state_project_references(
-        &global_state,
-        array_strings(global_state.get("project-order")),
-    );
-    saved_roots.extend(resolve_state_project_references(
-        &global_state,
-        array_strings(global_state.get("electron-saved-workspace-roots")),
-    ));
-    let saved_roots = unique_state_project_roots(saved_roots);
-    let saved_order = saved_roots
-        .iter()
-        .map(|project| project.path.clone())
-        .collect::<Vec<_>>();
-    if bool_param(body, "includeSaved", true) {
-        for project in &saved_roots {
-            upsert_project(
-                &mut projects,
-                &project.path,
-                "saved",
-                state_project_fields(project),
-            );
-        }
-    }
-    for project in resolve_state_project_references(
-        &global_state,
-        array_strings(global_state.get("active-workspace-roots")),
-    ) {
-        let mut fields = state_project_fields(&project);
-        fields.insert("active".to_string(), Value::Bool(true));
-        upsert_project(&mut projects, &project.path, "active", fields);
-    }
-    for project in resolve_state_project_references(
-        &global_state,
-        array_strings(global_state.get("pinned-project-ids")),
-    ) {
-        let mut fields = state_project_fields(&project);
-        fields.insert("pinned".to_string(), Value::Bool(true));
-        upsert_project(&mut projects, &project.path, "pinned", fields);
-    }
-    if bool_param(body, "includeTrusted", true) {
-        for (path, trust_level) in configured {
-            let mut fields = Map::new();
-            fields.insert("trustLevel".to_string(), Value::String(trust_level));
-            upsert_project(&mut projects, &path, "trusted", fields);
-        }
-    }
-    read_thread_projects(body, client, &mut projects)?;
+    upsert_project(&mut projects, scope.source()?, "employee", Map::new());
+    read_thread_projects(body, client, scope, &mut projects)?;
     let search_term = string_param(body, "searchTerm")
         .unwrap_or_default()
         .to_lowercase();
     let exists_only = bool_param(body, "existsOnly", false);
-    let mut items = projects
+    let items = projects
         .into_values()
         .filter(|project| {
             if exists_only && project.get("exists").and_then(Value::as_bool) != Some(true) {
@@ -308,32 +258,6 @@ fn list_projects(body: &Value, client: &CodexClient) -> Result<Value, HttpError>
                     .is_some_and(|value| value.to_lowercase().contains(&search_term))
         })
         .collect::<Vec<_>>();
-    items.sort_by(|left, right| {
-        let lp = left.get("pinned").and_then(Value::as_bool).unwrap_or(false);
-        let rp = right
-            .get("pinned")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if lp != rp {
-            return rp.cmp(&lp);
-        }
-        let lpath = left.get("path").and_then(Value::as_str).unwrap_or("");
-        let rpath = right.get("path").and_then(Value::as_str).unwrap_or("");
-        let li = saved_order
-            .iter()
-            .position(|path| path == lpath)
-            .unwrap_or(usize::MAX);
-        let ri = saved_order
-            .iter()
-            .position(|path| path == rpath)
-            .unwrap_or(usize::MAX);
-        li.cmp(&ri).then_with(|| {
-            left.get("title")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .cmp(right.get("title").and_then(Value::as_str).unwrap_or(""))
-        })
-    });
     let total = items.len();
     let cursor = usize_param(body, "cursor", 0);
     let limit = usize_param(body, "limit", DEFAULT_PROJECT_LIMIT).clamp(1, 500);
@@ -348,182 +272,14 @@ fn list_projects(body: &Value, client: &CodexClient) -> Result<Value, HttpError>
         Value::Null
     };
     Ok(
-        json!({"result": {"projects": page, "items": page, "total": total, "nextCursor": next_cursor, "codexHome": home}}),
+        json!({"result": {"projects": page, "items": page, "total": total, "nextCursor": next_cursor}}),
     )
-}
-
-pub(crate) fn resolve_state_project_references(
-    global_state: &Value,
-    references: Vec<String>,
-) -> Vec<StateProjectRoot> {
-    let known_projects = state_project_roots(global_state);
-    let mut resolved = Vec::new();
-    for reference in references {
-        let matches = known_projects
-            .iter()
-            .filter(|project| project.project_id.as_deref() == Some(reference.as_str()))
-            .cloned()
-            .collect::<Vec<_>>();
-        if !matches.is_empty() {
-            resolved.extend(matches);
-            continue;
-        }
-        let Some(path) = normalize_state_project_path(&reference) else {
-            continue;
-        };
-        if let Some(project) = known_projects
-            .iter()
-            .find(|project| project.path == path)
-            .cloned()
-        {
-            resolved.push(project);
-        } else {
-            resolved.push(StateProjectRoot {
-                path: path.clone(),
-                project_id: None,
-                project_name: None,
-                root_paths: vec![path],
-            });
-        }
-    }
-    unique_state_project_roots(resolved)
-}
-
-fn state_project_roots(global_state: &Value) -> Vec<StateProjectRoot> {
-    let mut projects = Vec::new();
-    if let Some(local_projects) = global_state
-        .get("local-projects")
-        .and_then(Value::as_object)
-    {
-        for (fallback_id, value) in local_projects {
-            let project_id = value
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or(fallback_id)
-                .to_string();
-            let project_name = value
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|name| !name.trim().is_empty())
-                .map(str::to_string);
-            let root_paths = unique_strings(
-                array_strings(value.get("rootPaths"))
-                    .into_iter()
-                    .filter_map(|path| normalize_state_project_path(&path))
-                    .collect(),
-            );
-            for path in &root_paths {
-                projects.push(StateProjectRoot {
-                    path: path.clone(),
-                    project_id: Some(project_id.clone()),
-                    project_name: project_name.clone(),
-                    root_paths: root_paths.clone(),
-                });
-            }
-        }
-    }
-
-    let mut assignment_roots: HashMap<String, Vec<String>> = HashMap::new();
-    if let Some(assignments) = global_state
-        .get("thread-project-assignments")
-        .and_then(Value::as_object)
-    {
-        for assignment in assignments.values() {
-            let Some(project_id) = assignment.get("projectId").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(path) = assignment
-                .get("cwd")
-                .and_then(Value::as_str)
-                .and_then(normalize_state_project_path)
-            else {
-                continue;
-            };
-            let roots = assignment_roots.entry(project_id.to_string()).or_default();
-            if !roots.contains(&path) {
-                roots.push(path);
-            }
-        }
-    }
-    for (project_id, root_paths) in assignment_roots {
-        if projects
-            .iter()
-            .any(|project| project.project_id.as_deref() == Some(project_id.as_str()))
-        {
-            continue;
-        }
-        for path in &root_paths {
-            projects.push(StateProjectRoot {
-                path: path.clone(),
-                project_id: Some(project_id.clone()),
-                project_name: None,
-                root_paths: root_paths.clone(),
-            });
-        }
-    }
-    unique_state_project_roots(projects)
-}
-
-fn unique_state_project_roots(projects: Vec<StateProjectRoot>) -> Vec<StateProjectRoot> {
-    let mut out = Vec::new();
-    for project in projects {
-        if !out
-            .iter()
-            .any(|candidate: &StateProjectRoot| candidate.path == project.path)
-        {
-            out.push(project);
-        }
-    }
-    out
-}
-
-fn state_project_fields(project: &StateProjectRoot) -> Map<String, Value> {
-    let mut fields = Map::new();
-    if let Some(project_id) = &project.project_id {
-        fields.insert("projectId".to_string(), Value::String(project_id.clone()));
-    }
-    if let Some(project_name) = &project.project_name {
-        fields.insert(
-            "projectName".to_string(),
-            Value::String(project_name.clone()),
-        );
-        fields.insert("title".to_string(), Value::String(project_name.clone()));
-    }
-    fields.insert(
-        "rootPaths".to_string(),
-        Value::Array(
-            project
-                .root_paths
-                .iter()
-                .cloned()
-                .map(Value::String)
-                .collect(),
-        ),
-    );
-    fields
-}
-
-fn normalize_state_project_path(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let path = if trimmed == "~" {
-        home_dir()
-    } else if let Some(rest) = trimmed.strip_prefix("~/") {
-        home_dir().join(rest)
-    } else {
-        PathBuf::from(trimmed)
-    };
-    if !path.is_absolute() {
-        return None;
-    }
-    Some(path.display().to_string())
 }
 
 fn read_thread_projects(
     body: &Value,
     client: &CodexClient,
+    scope: &Scope<'_>,
     projects: &mut Map<String, Value>,
 ) -> Result<(), HttpError> {
     if !bool_param(body, "includeThreadStats", true) {
@@ -557,7 +313,7 @@ fn read_thread_projects(
             }
         }
         let result = client.request("thread/list", params, timeout_ms(body))?;
-        let threads = result
+        let mut threads = result
             .get("data")
             .and_then(Value::as_array)
             .cloned()
@@ -566,6 +322,7 @@ fn read_thread_projects(
             .map(normalize_thread_list_item)
             .collect::<Vec<_>>();
         let page_was_empty = threads.is_empty();
+        threads.retain(|t| logical_thread_id(t).is_some_and(|id| scope.owns(id)));
         merge_unique_threads(&mut unique_threads, &mut thread_indexes, threads);
         cursor = result.get("nextCursor").cloned().unwrap_or(Value::Null);
         if cursor.is_null() || page_was_empty {
@@ -573,18 +330,11 @@ fn read_thread_projects(
         }
     }
     for thread in &unique_threads {
-        if let Some(cwd) = thread.get("cwd").and_then(Value::as_str) {
-            if let Some(path) = normalize_project_path(cwd) {
-                let project = upsert_project(projects, &path, "threads", Map::new());
-                let count = project
-                    .get("sessionCount")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
-                    + 1;
-                project["sessionCount"] = Value::from(count);
-                if let Some(timestamp) = thread_timestamp(thread) {
-                    project["lastActiveAt"] = timestamp;
-                }
+        let project = upsert_project(projects, scope.source()?, "threads", Map::new());
+        project["sessionCount"] = json!(project["sessionCount"].as_u64().unwrap_or_default() + 1);
+        if let Some(timestamp) = thread_timestamp(thread) {
+            if project["lastActiveAt"].is_null() {
+                project["lastActiveAt"] = timestamp;
             }
         }
     }
@@ -625,6 +375,7 @@ fn normalize_thread_list_item(item: Value) -> Value {
 
 fn request_unique_threads(
     client: &CodexClient,
+    scope: &Scope<'_>,
     method: &str,
     params: Value,
     request_timeout_ms: Option<u64>,
@@ -662,7 +413,7 @@ fn request_unique_threads(
         }
 
         let page = client.request(method, page_params, request_timeout_ms)?;
-        let page_threads = page
+        let mut page_threads = page
             .get("data")
             .and_then(Value::as_array)
             .cloned()
@@ -671,13 +422,14 @@ fn request_unique_threads(
             .map(normalize_thread_list_item)
             .collect::<Vec<_>>();
         let page_was_empty = page_threads.is_empty();
+        page_threads.retain(|t| logical_thread_id(t).is_some_and(|id| scope.owns(id)));
         merge_unique_threads(&mut threads, &mut thread_indexes, page_threads);
         next_cursor = page.get("nextCursor").cloned().unwrap_or(Value::Null);
 
         if result.is_none() {
             result = Some(page);
         }
-        if requested_limit.is_none()
+        if (requested_limit.is_none() && !threads.is_empty())
             || requested_limit.is_some_and(|limit| threads.len() >= limit)
             || next_cursor.is_null()
             || page_was_empty
@@ -827,41 +579,6 @@ fn usize_param(body: &Value, key: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-pub(crate) fn read_json_file(path: &Path) -> Value {
-    fs::read(path)
-        .ok()
-        .and_then(|content| json_compat::from_slice(&content).ok())
-        .unwrap_or_else(|| json!({}))
-}
-
-fn parse_codex_project_config(path: &Path) -> Vec<(String, String)> {
-    let Ok(content) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let mut result = Vec::new();
-    let mut current: Option<String> = None;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if let Some(raw) = trimmed
-            .strip_prefix("[projects.\"")
-            .and_then(|value| value.strip_suffix("\"]"))
-        {
-            current = normalize_project_path(&raw.replace("\\\"", "\""));
-            continue;
-        }
-        if let Some(project) = current.as_ref() {
-            if let Some(value) = trimmed
-                .strip_prefix("trust_level")
-                .and_then(|value| value.split_once('='))
-                .map(|(_, value)| value.trim().trim_matches('"').to_string())
-            {
-                result.push((project.clone(), value));
-            }
-        }
-    }
-    result
-}
-
 fn upsert_project<'a>(
     projects: &'a mut Map<String, Value>,
     path: &str,
@@ -920,52 +637,6 @@ fn thread_timestamp(thread: &Value) -> Option<Value> {
         }
     }
     None
-}
-
-fn unique_strings(values: Vec<String>) -> Vec<String> {
-    let mut out = Vec::new();
-    for value in values {
-        if !value.trim().is_empty() && !out.iter().any(|candidate| candidate == &value) {
-            out.push(value);
-        }
-    }
-    out
-}
-
-fn array_strings(value: Option<&Value>) -> Vec<String> {
-    value
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .filter(|value| !value.trim().is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn normalize_project_path(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let expanded = if trimmed == "~" {
-        home_dir()
-    } else if let Some(rest) = trimmed.strip_prefix("~/") {
-        home_dir().join(rest)
-    } else {
-        PathBuf::from(trimmed)
-    };
-    let absolute = if expanded.is_absolute() {
-        expanded
-    } else {
-        env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(expanded)
-    };
-    Some(absolute.display().to_string())
 }
 
 #[cfg(test)]

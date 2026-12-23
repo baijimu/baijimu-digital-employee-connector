@@ -4,6 +4,14 @@ use serde_json::{json, Value};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Bind {
+    name: String,
+    description: String,
+    enabled: bool,
+    confirm_device: bool,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Identity {
     name: String,
     description: String,
@@ -40,7 +48,7 @@ pub(crate) fn handle(
         ),
         (
             "POST",
-            "/management/employee/register"
+            "/management/employee/bind"
             | "/management/employee/stop"
             | "/management/employee/update"
             | "/management/employee/configure"
@@ -53,7 +61,23 @@ pub(crate) fn handle(
 fn read(state: &AppState) -> Result<Value, HttpError> {
     let client = state.client()?;
     let employee = employee::load(client.state_dir())?;
-    Ok(json!({"employee":employee,"taskRoot":client.state_dir().join("worktrees")}))
+    view(employee, client.state_dir())
+}
+
+fn view(employee: Option<employee::Employee>, root: &std::path::Path) -> Result<Value, HttpError> {
+    let bound = employee.as_ref().is_some_and(|e| e.binding().is_ok());
+    let mut public = json!(employee);
+    if let Some(obj) = public.as_object_mut() {
+        obj.remove("binding");
+        obj.remove("device");
+        if !bound {
+            obj.insert("enabled".into(), json!(false));
+            obj.insert("authorizedWorkspaceIds".into(), json!([]));
+        }
+    }
+    Ok(
+        json!({"employee":public,"deviceBound":bound,"codexHome":crate::device_codex_home(),"taskRoot":root.join("worktrees")}),
+    )
 }
 
 fn change(path: &str, body: &Value, state: &AppState) -> Result<Value, HttpError> {
@@ -62,16 +86,27 @@ fn change(path: &str, body: &Value, state: &AppState) -> Result<Value, HttpError
         .write()
         .map_err(|_| HttpError::internal("员工配置锁异常"))?;
     let directory = client.state_dir();
-    let mut employee = if path == "/management/employee/register" {
-        if employee::load(directory)?.is_some() {
-            return Err(HttpError::new(409, "员工已注册，请修改现有员工"));
+    let mut employee = if path == "/management/employee/bind" {
+        let bind: Bind = decode(body)?;
+        if !bind.confirm_device {
+            return Err(HttpError::new(400, "需要设备主人确认专用设备绑定"));
         }
-        let identity: Identity = decode(body)?;
-        employee::Employee::registered(identity.name, identity.description, identity.enabled)?
+        let mut next = employee::Employee::registered(bind.name, bind.description, bind.enabled)?;
+        if let Some(previous) = employee::load(directory)? {
+            if previous.binding().is_ok() {
+                return Err(HttpError::new(409, "本机已绑定员工，请修改现有员工"));
+            }
+            next.working_directory = previous.working_directory;
+            next.git_worktree = previous.git_worktree;
+        }
+        next
     } else {
         employee::require(directory)?
     };
-    let mut retire = path == "/management/employee/stop";
+    let mut retire = path == "/management/employee/stop" || path == "/management/employee/bind";
+    if !retire {
+        employee.binding()?;
+    }
     match path {
         "/management/employee/stop" => employee.enabled = false,
         "/management/employee/update" => {
@@ -135,5 +170,5 @@ fn change(path: &str, body: &Value, state: &AppState) -> Result<Value, HttpError
     } else {
         state.close_streams(|workspace| employee.authorize(workspace).is_ok());
     }
-    Ok(json!({"employee":employee,"taskRoot":client.state_dir().join("worktrees")}))
+    view(Some(employee), client.state_dir())
 }

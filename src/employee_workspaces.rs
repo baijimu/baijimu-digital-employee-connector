@@ -44,7 +44,7 @@ pub(crate) fn list() -> Result<Vec<Workspace>, HttpError> {
                 "--json",
             ])
             .output()
-            .map_err(|_| HttpError::internal("无法启动平台 CLI 读取工作区"))?;
+            .map_err(|_| HttpError::internal("无法启动 baijimu workspace list 读取工作区"))?;
         if !output.status.success() {
             return Err(HttpError::new(
                 502,

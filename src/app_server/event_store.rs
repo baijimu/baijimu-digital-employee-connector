@@ -17,6 +17,7 @@ const STREAM_SUBSCRIBER_CAPACITY: usize = 1024;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ConnectorEvent {
+    workspace: u64,
     sequence: u64,
     received_at: String,
     method: String,
@@ -27,7 +28,7 @@ pub(crate) struct ConnectorEvent {
 struct EventState {
     sequence: u64,
     retained: VecDeque<ConnectorEvent>,
-    subscribers: Vec<SyncSender<ConnectorEvent>>,
+    subscribers: Vec<(u64, SyncSender<ConnectorEvent>)>,
 }
 
 /// A position in this process's notification stream: `{streamId}:{sequence}`.
@@ -97,6 +98,7 @@ impl ConnectorEvent {
 pub(crate) struct EventStore {
     state: Mutex<EventState>,
     publisher: Option<EventPublisher>,
+    root: Option<std::path::PathBuf>,
     stream_id: String,
 }
 struct EventPublisher {
@@ -118,6 +120,14 @@ struct PublisherWorker {
 }
 impl EventStore {
     pub(crate) fn push(&self, method: &str, params: Value) {
+        let workspace = if let Some(root) = &self.root {
+            let Some(owner) = crate::worktrees::event_workspace(root, &params) else {
+                return;
+            };
+            owner
+        } else {
+            0
+        };
         if method == "turn/completed" {
             if let Some(thread_id) = params.get("threadId").and_then(Value::as_str) {
                 if let Err(error) = thread_state::mark_thread_unread(&connector_home(), thread_id) {
@@ -143,6 +153,7 @@ impl EventStore {
         .ok()
         .flatten();
         let event = ConnectorEvent {
+            workspace,
             sequence,
             received_at,
             method: method.to_string(),
@@ -152,9 +163,9 @@ impl EventStore {
         while state.retained.len() > MAX_EVENTS {
             state.retained.pop_front();
         }
-        state
-            .subscribers
-            .retain(|subscriber| subscriber.try_send(event.clone()).is_ok());
+        state.subscribers.retain(|(owner, subscriber)| {
+            *owner != workspace || subscriber.try_send(event.clone()).is_ok()
+        });
         drop(state);
         if let (Some(publisher), Some(domain_event)) = (&self.publisher, domain_event) {
             publisher.publish_domain(domain_event);
@@ -164,7 +175,15 @@ impl EventStore {
     /// Opens the live stream after `after`. Retained entries newer than the
     /// cursor are replayed first; a cursor from another process run or one
     /// that left the retention window yields a resync at the current tail.
+    #[cfg(test)]
     pub(crate) fn subscribe(&self, after: Option<&StreamCursor>) -> StreamSubscription {
+        self.subscribe_for(0, after)
+    }
+    pub(crate) fn subscribe_for(
+        &self,
+        workspace: u64,
+        after: Option<&StreamCursor>,
+    ) -> StreamSubscription {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let (sender, live) = mpsc::sync_channel(STREAM_SUBSCRIBER_CAPACITY);
         let current = StreamCursor {
@@ -185,7 +204,7 @@ impl EventStore {
                 let backlog = state
                     .retained
                     .iter()
-                    .filter(|event| event.sequence > after.sequence)
+                    .filter(|event| event.workspace == workspace && event.sequence > after.sequence)
                     .cloned()
                     .map(|event| event.into_entry(&self.stream_id))
                     .collect();
@@ -193,7 +212,7 @@ impl EventStore {
             }
             Some(_) => (Some(current), Vec::new()),
         };
-        state.subscribers.push(sender);
+        state.subscribers.push((workspace, sender));
         StreamSubscription {
             resync,
             backlog,
@@ -202,7 +221,11 @@ impl EventStore {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn recent(&self, body: &Value) -> Value {
+        self.recent_for(0, body)
+    }
+    pub(super) fn recent_for(&self, workspace: u64, body: &Value) -> Value {
         let after_sequence = body
             .get("afterSequence")
             .and_then(Value::as_u64)
@@ -216,7 +239,7 @@ impl EventStore {
         let events = state
             .retained
             .iter()
-            .filter(|event| event.sequence > after_sequence)
+            .filter(|event| event.workspace == workspace && event.sequence > after_sequence)
             .rev()
             .take(limit)
             .collect::<Vec<_>>()
@@ -322,14 +345,16 @@ impl EventStore {
         Self {
             state: Mutex::new(EventState::default()),
             publisher: None,
+            root: None,
             stream_id: "test-stream".into(),
         }
     }
 
-    pub(super) fn new() -> Self {
+    pub(super) fn new(root: std::path::PathBuf) -> Self {
         Self {
             state: Mutex::new(EventState::default()),
             publisher: EventPublisher::from_env(),
+            root: Some(root),
             stream_id: random_event_id(),
         }
     }
@@ -423,6 +448,25 @@ mod stream_tests {
             .iter()
             .map(|entry| entry.cursor.sequence)
             .collect()
+    }
+
+    #[test]
+    fn stream_backlog_live_and_recent_respect_workspace() {
+        let store = EventStore::in_memory();
+        store.push("item/started", json!({"private":true}));
+        let other = store.subscribe_for(1, Some(&cursor("test-stream", 0)));
+        assert!(other.backlog.is_empty());
+        assert!(other.resync.is_none());
+        store.push("item/completed", json!({"private":true}));
+        assert!(other.live.try_recv().is_err());
+        assert_eq!(store.recent_for(1, &json!({}))["events"], json!([]));
+        assert_eq!(
+            store.recent_for(0, &json!({}))["events"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]

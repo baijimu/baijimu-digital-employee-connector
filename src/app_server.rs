@@ -99,7 +99,7 @@ impl CodexClient {
         let connector_home = crate::process_runtime::connector_home();
         Self::new_with_home(
             options,
-            crate::process_runtime::employee_codex_home(),
+            crate::process_runtime::device_codex_home(),
             connector_home,
         )
     }
@@ -118,11 +118,11 @@ impl CodexClient {
         };
         Self {
             options,
-            state_dir,
+            state_dir: state_dir.clone(),
             runtime: Mutex::new(runtime),
             lifecycle: Mutex::new(()),
             retired: AtomicBool::new(false),
-            events: Arc::new(EventStore::new()),
+            events: Arc::new(EventStore::new(state_dir)),
         }
     }
 
@@ -272,11 +272,7 @@ impl CodexClient {
     }
 
     fn start_process_locked(&self) -> Result<Arc<ProcessSession>, HttpError> {
-        let runtime = child_process::private_dir(&self.state_dir, "runtime")
-            .map_err(|e| HttpError::internal(e.to_string()))?;
-        child_process::private_dir(&runtime, "codex")
-            .map_err(|e| HttpError::internal(e.to_string()))?;
-        let inspection = match codex_binary::inspect(&runtime) {
+        let inspection = match codex_binary::inspect() {
             Ok(inspection) => inspection,
             Err(error) => {
                 let message = error.to_string();
@@ -330,7 +326,7 @@ impl CodexClient {
         inspection: codex_binary::CliInspection,
     ) -> Result<Arc<ProcessSession>, HttpError> {
         let active_home = self.active_codex_home();
-        crate::process_runtime::prepare_employee_home(&active_home).map_err(HttpError::internal)?;
+
         let args = if self.options.extra_args.is_empty() {
             vec![
                 "app-server".to_string(),
@@ -341,16 +337,14 @@ impl CodexClient {
             self.options.extra_args.clone()
         };
         let mut command = Command::new(codex_binary::command());
-        child_process::private_environment(&mut command, &self.state_dir.join("runtime"))
-            .map_err(|e| HttpError::internal(e.to_string()))?;
+        child_process::device_command(&mut command);
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
         let mut child = command
-            .args(["-c", "cli_auth_credentials_store=\"file\""])
-            .args(["-c", "allow_login_shell=false"])
+            .current_dir(crate::home_dir())
             .args(args)
             .env("CODEX_HOME", active_home)
             .stdin(Stdio::piped())
@@ -407,15 +401,16 @@ impl CodexClient {
         Ok(session)
     }
 
-    pub(crate) fn recent_events(&self, body: &Value) -> Value {
-        self.events.recent(body)
+    pub(crate) fn recent_events(&self, workspace: u64, body: &Value) -> Value {
+        self.events.recent_for(workspace, body)
     }
 
     pub(crate) fn subscribe_notifications(
         &self,
+        workspace: u64,
         after: Option<&event_store::StreamCursor>,
     ) -> event_store::StreamSubscription {
-        self.events.subscribe(after)
+        self.events.subscribe_for(workspace, after)
     }
 
     pub(crate) fn retire(&self) {

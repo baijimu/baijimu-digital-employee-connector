@@ -61,3 +61,19 @@ fn persisted_registration_survives_restart_and_corruption_fails_closed() {
         .contains("private-value"));
     fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn legacy_and_other_device_grants_cannot_enable_access() {
+    let mut employee = Employee::registered("employee".into(), "".into(), true).unwrap();
+    employee.working_directory = Some(std::env::current_dir().unwrap().to_string_lossy().into());
+    employee.authorized_workspace_ids.insert(42);
+    employee.device = Some("0".repeat(64));
+    employee.validate().unwrap();
+    assert!(employee.authorize(42).is_err());
+    employee.schema_version = "1.0.0".into();
+    assert!(employee.validate().is_err());
+    employee.device = None;
+    employee.binding = None;
+    employee.validate().unwrap();
+    assert!(employee.authorize(42).is_err());
+}
