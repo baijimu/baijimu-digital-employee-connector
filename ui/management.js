@@ -2,6 +2,14 @@ const notice = document.querySelector('#notice');
 const employeeForm = document.querySelector('#employee-form');
 const executionForm = document.querySelector('#execution-form');
 const authorizationForm = document.querySelector('#authorization-form');
+const isolated = executionForm.elements.gitWorktree;
+const stopButton = document.querySelector('#employee-stop');
+function describeMode() {
+  document.querySelector('#directory-info').textContent = isolated.checked
+    ? '选择有提交的 Git 仓库根目录。新会话从 HEAD 开始，代码命令不开放网络或提权。旧会话不能切入新工作树。工作树保留供您检查，不自动合并。'
+    : '直接在所选目录执行，会修改其中的文件。请使用数字员工专用目录，避免与正在编辑的文件冲突。';
+}
+isolated.addEventListener('change', describeMode);
 let busy = false;
 let registered = false;
 let workspaceChoices = [];
@@ -14,7 +22,7 @@ function report(message, error = false) {
 
 function lock(value) {
   busy = value;
-  document.querySelectorAll('button').forEach(button => { button.disabled = value; });
+  document.querySelectorAll('button:not(#employee-stop)').forEach(button => { button.disabled = value; });
   document.querySelector('#employee-fields').disabled = value;
   document.querySelector('#execution-fields').disabled = value || !registered;
   document.querySelector('#authorization-fields').disabled = value || !registered;
@@ -38,6 +46,12 @@ async function operation(name, payload, apply) {
 function render(state) {
   const employee = state.employee;
   registered = employee !== null;
+  document.querySelector('#safety').hidden = !registered;
+  isolated.checked = employee?.gitWorktree ?? !employee?.workingDirectory;
+  describeMode();
+  const taskRoot = document.querySelector('#task-root');
+  taskRoot.hidden = !employee?.gitWorktree;
+  taskRoot.textContent = employee?.gitWorktree ? '工作树保存位置 · ' + state.taskRoot : '';
   document.querySelector('#registration-status').textContent = !registered
     ? '未注册' : employee.enabled ? '已注册 · 已启用' : '已注册 · 已停用';
   document.querySelector('#save-employee').textContent = registered ? '保存员工资料' : '注册员工';
@@ -70,6 +84,21 @@ function render(state) {
     : '请读取当前本机账号可访问的工作区。';
 }
 
+stopButton.addEventListener('click', async () => {
+  stopButton.disabled = true;
+  try {
+    const result = await window.baijimuLocalApp.invoke('employeeStop', {});
+    render(result);
+    document.querySelector('#login-result').hidden = true;
+    document.querySelector('#login-url').value = '';
+    report('已停止接单并关闭数字员工的 Codex 进程。');
+  } catch (error) {
+    report(error instanceof Error ? error.message : String(error), true);
+  } finally {
+    stopButton.disabled = false;
+  }
+});
+
 employeeForm.addEventListener('submit', event => {
   event.preventDefault();
   void operation(registered ? 'employeeUpdate' : 'employeeRegister', {
@@ -82,6 +111,7 @@ employeeForm.addEventListener('submit', event => {
 executionForm.addEventListener('submit', event => {
   event.preventDefault();
   void operation('employeeConfigure', {
+    gitWorktree: isolated.checked,
     workingDirectory: executionForm.elements.workingDirectory.value.trim(),
   }, render);
 });

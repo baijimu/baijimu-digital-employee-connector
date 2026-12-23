@@ -13,6 +13,8 @@ pub(crate) struct Employee {
     pub description: String,
     pub enabled: bool,
     pub working_directory: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub git_worktree: bool,
     pub authorized_workspace_ids: BTreeSet<u64>,
 }
 
@@ -24,6 +26,7 @@ impl Employee {
             description,
             enabled,
             working_directory: None,
+            git_worktree: false,
             authorized_workspace_ids: BTreeSet::new(),
         };
         employee.validate()?;

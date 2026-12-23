@@ -11,7 +11,8 @@ pub(crate) fn invoke_http(
         .runtime_operation
         .read()
         .map_err(|_| HttpError::internal("员工配置锁异常"))?;
-    let employee = employee::require(state.client.state_dir())?;
+    let client = _guard.clone();
+    let employee = employee::require(client.state_dir())?;
     employee.authorize(workspace)?;
     // This request is now accepted. Revocation must not wait for its Codex RPC.
     drop(_guard);
@@ -34,5 +35,5 @@ pub(crate) fn invoke_http(
         return serde_json::to_value(prepared)
             .map_err(|error| HttpError::internal(error.to_string()));
     }
-    crate::invoke::handle_invoke(path, &body, &state.client)
+    crate::worktrees::invoke(path, body, &employee, workspace, &client)
 }

@@ -43,6 +43,7 @@ pub fn prepare(request: CheckoutRequest) -> Result<CheckoutResult> {
         .with_context(|| format!("创建平台项目目录失败: {}", directory.display()))?;
     let mut command =
         crate::baijimu_cli::command().context("Bridge Agent 未提供平台管理的 baijimu CLI")?;
+    crate::child_process::isolate_from_connector_environment(&mut command);
     command
         .args([
             "project",
@@ -143,7 +144,11 @@ fn inspect_existing(directory: &Path, request: &CheckoutRequest) -> Result<Check
 }
 
 fn git_output(directory: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
+    let mut git = Command::new("git");
+    let runtime =
+        crate::child_process::private_dir(&crate::process_runtime::connector_home(), "runtime")?;
+    crate::child_process::private_environment(&mut git, &runtime)?;
+    let output = git
         .arg("-C")
         .arg(directory)
         .args(args)

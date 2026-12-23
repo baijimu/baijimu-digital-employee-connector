@@ -9,7 +9,25 @@ use std::time::Duration;
 // Minimum app-server protocol used by paginated thread operations. This is
 // independent of the current installation catalog's release target.
 pub(crate) fn command() -> String {
-    std::env::var("DIGITAL_EMPLOYEE_CODEX_BINARY").unwrap_or_else(|_| COMMAND.to_string())
+    let configured =
+        std::env::var("DIGITAL_EMPLOYEE_CODEX_BINARY").unwrap_or_else(|_| COMMAND.into());
+    let path = std::path::Path::new(&configured);
+    let resolved = if path.is_absolute() {
+        path.canonicalize().ok()
+    } else {
+        let mut name = path.to_path_buf();
+        if cfg!(windows) && name.extension().is_none() {
+            name.set_extension("exe");
+        }
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(&name))
+            .find(|p| p.is_file())
+            .and_then(|p| p.canonicalize().ok())
+    };
+    resolved
+        .and_then(|p| p.to_str().map(str::to_owned))
+        .unwrap_or(configured)
 }
 
 pub(crate) fn protocol_minimum() -> semver::Version {
@@ -96,14 +114,18 @@ impl fmt::Display for CommandError {
 
 impl std::error::Error for CommandError {}
 
-pub fn inspect() -> Result<CliInspection, CommandError> {
-    inspect_command(&command())
+pub fn inspect(runtime: &std::path::Path) -> Result<CliInspection, CommandError> {
+    inspect_command(&command(), runtime)
 }
 
-fn inspect_command(command: &str) -> Result<CliInspection, CommandError> {
-    let version_output = command_output(command, &["--version"]).map_err(|error| CommandError {
-        reason: format!("执行 codex --version 失败：{error}"),
-    })?;
+fn inspect_command(
+    command: &str,
+    runtime: &std::path::Path,
+) -> Result<CliInspection, CommandError> {
+    let version_output =
+        command_output(runtime, command, &["--version"]).map_err(|error| CommandError {
+            reason: format!("执行 codex --version 失败：{error}"),
+        })?;
     if !version_output.status.success() {
         return Err(CommandError {
             reason: format!("codex --version 退出状态为 {}", version_output.status),
@@ -118,7 +140,7 @@ fn inspect_command(command: &str) -> Result<CliInspection, CommandError> {
     let version =
         Some(if stdout.is_empty() { stderr } else { stdout }).filter(|value| !value.is_empty());
 
-    match command_output(command, &["app-server", "--help"]) {
+    match command_output(runtime, command, &["app-server", "--help"]) {
         Ok(output) if output.status.success() => Ok(CliInspection {
             version,
             app_server_supported: true,
@@ -137,10 +159,20 @@ fn inspect_command(command: &str) -> Result<CliInspection, CommandError> {
     }
 }
 
-fn command_output(command: &str, arguments: &[&str]) -> io::Result<std::process::Output> {
+fn command_output(
+    runtime: &std::path::Path,
+    command: &str,
+    arguments: &[&str],
+) -> io::Result<std::process::Output> {
     const MAX_ATTEMPTS: usize = 5;
     for attempt in 1..=MAX_ATTEMPTS {
-        match Command::new(command).args(arguments).output() {
+        let mut child = Command::new(command);
+        crate::child_process::private_environment(&mut child, runtime)?;
+        match child
+            .env("CODEX_HOME", runtime.join("codex"))
+            .args(arguments)
+            .output()
+        {
             Err(error) if is_transient_executable_busy(&error) && attempt < MAX_ATTEMPTS => {
                 thread::sleep(Duration::from_millis(25));
             }
@@ -213,7 +245,11 @@ mod tests {
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 1.2.3'; exit 0; fi\nif [ \"$1\" = \"app-server\" ] && [ \"$2\" = \"--help\" ]; then exit 0; fi\nif [ \"$1\" = \"app-server\" ] && [ \"$2\" = \"proxy\" ] && [ \"$3\" = \"--help\" ]; then exit 0; fi\nif [ \"$1\" = \"app-server\" ] && [ \"$2\" = \"daemon\" ] && [ \"$3\" = \"--help\" ]; then exit 0; fi\nexit 2\n",
         );
 
-        let inspection = inspect_command(command.to_str().expect("utf8 path")).expect("inspect");
+        let inspection = inspect_command(
+            command.to_str().expect("utf8 path"),
+            command.parent().unwrap(),
+        )
+        .expect("inspect");
 
         assert_eq!(inspection.version.as_deref(), Some("codex-cli 1.2.3"));
         assert!(inspection.app_server_supported);
@@ -253,7 +289,11 @@ mod tests {
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 1.2.3'; exit 0; fi\nexit 3\n",
         );
 
-        let inspection = inspect_command(command.to_str().expect("utf8 path")).expect("inspect");
+        let inspection = inspect_command(
+            command.to_str().expect("utf8 path"),
+            command.parent().unwrap(),
+        )
+        .expect("inspect");
 
         assert!(!inspection.app_server_supported);
         assert!(inspection
@@ -265,9 +305,12 @@ mod tests {
 
     #[test]
     fn unavailable_command_error_names_the_path_contract() {
-        let error = inspect_command("baijimu-codex-command-that-does-not-exist")
+        let dir = std::env::temp_dir().join(format!("missing-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let error = inspect_command("baijimu-codex-command-that-does-not-exist", &dir)
             .expect_err("missing command must fail");
 
+        std::fs::remove_dir_all(dir).unwrap();
         assert!(error.to_string().contains("当前进程 PATH"));
         assert_eq!(error.data_value()["command"], COMMAND);
     }

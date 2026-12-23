@@ -1,5 +1,6 @@
 """Real private app-server smoke check; no login or model turn is performed."""
 import argparse
+import concurrent.futures
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,13 @@ def main():
         cwd = root / "project"
         cwd.mkdir()
         cwd = cwd.resolve()
+        def git(*args):
+            subprocess.run(["git", "-c", "user.email=test@example.invalid", "-c", "user.name=Test", "-c", "commit.gpgSign=false", "-c", "core.hooksPath=" + str(root / "empty"), *args], cwd=cwd, check=True, capture_output=True)
+        git("init")
+        (cwd / "file").write_text("committed")
+        git("add","file")
+        git("commit","-m","fixture")
+        (cwd / "file").write_text("employee draft")
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
             port = reservation.getsockname()[1]
@@ -101,9 +109,55 @@ def main():
                 task = created["data"]["result"]["thread"]["id"]
                 status, read = request("/invoke/readThread", {"threadId": task})
                 assert status == 200 and read["data"]["result"]["thread"]["id"] == task, read
+                def subscribe():
+                    req = urllib.request.Request(f"http://127.0.0.1:{port}/streams/notifications", headers={
+                        "Authorization":"Bearer "+token, "X-Baijimu-Workspace-Id":"1"})
+                    return opener.open(req,timeout=4)
+
+                stream=subscribe()
                 assert request("/management/employee/authorize", {"authorizedWorkspaceIds":[]})[0] == 200
+                assert not stream.read()
+                try:
+                    subscribe()
+                    raise AssertionError("revoked SSE was accepted")
+                except urllib.error.HTTPError as error:
+                    assert error.code == 403
                 assert request("/invoke/readThread", {"threadId": task})[0] == 403
                 assert json.loads((state / "employee.json").read_text())["authorizedWorkspaceIds"] == []
+                isolated = {"workingDirectory":str(cwd),"gitWorktree":True}
+                assert request("/management/employee/configure", isolated)[0] == 409
+                assert request("/management/employee/stop", {})[0] == 200
+                if os.name == "posix":
+                    try:
+                        os.kill(child_pid,0)
+                    except ProcessLookupError:
+                        pass
+                    else:
+                        raise AssertionError("private Codex survived emergency stop")
+                assert not request("/management/v1/setup/state")[1]["data"]["appServer"]["running"]
+                assert request("/management/employee/configure", isolated)[0] == 200
+                assert request("/management/employee/authorize", {"authorizedWorkspaceIds":[1]})[0] == 200
+                assert request("/invoke/startThread", {})[0] == 403
+                assert request("/management/employee/update", {"name":"Fixture employee","description":"Test","enabled":True})[0] == 200
+                with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                    works=list(pool.map(lambda _:request("/invoke/startThread", {"cwd":str(cwd)}),range(2)))
+                for code,data in works:
+                    assert code==200, data
+                threads=[x[1]["data"]["result"]["thread"] for x in works]
+                dirs=[Path(t["cwd"]) for t in threads]
+                assert dirs[0]!=dirs[1] and all(d.is_relative_to((state/"worktrees").resolve()) for d in dirs)
+                assert all((d/"file").read_text()=="committed" for d in dirs)
+                (dirs[0]/"file").write_text("task edit")
+                assert (dirs[1]/"file").read_text()=="committed" and (cwd/"file").read_text()=="employee draft"
+                assert request("/invoke/steerTurn",{"threadId":task,"input":"must be rejected"})[0]==409
+                assert request("/invoke/steerTurn",{"threadId":threads[0]["id"],"input":"invalid"})[0]==400
+                assert request("/invoke/startThread",{"cwd":str(dirs[0])})[0]==409
+                assert request("/management/employee/stop", {})[0]==200
+                assert request("/management/employee/update", {"name":"Fixture employee","description":"Test","enabled":True})[0] == 200
+                assert request("/invoke/steerTurn",{"threadId":threads[0]["id"],"input":"invalid"})[0]==400
+                assert request("/management/account/read")[0]==200
+                child_pid=request("/invoke/status",{})[1]["data"]["appServer"]["pid"]
+                print("PASS: stop, SSE revocation, concurrent isolated worktrees, original draft, old thread rejection")
                 print("PASS: registration, local configuration, grants/revocation, raw RPC denial, private account, thread start/read")
             finally:
                 process.terminate()

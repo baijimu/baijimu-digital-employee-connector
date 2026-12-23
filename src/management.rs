@@ -13,7 +13,11 @@ pub(crate) fn account(
         ("POST", "/management/account/logout") => ("account/logout", json!({})),
         _ => return None,
     };
-    Some(state.client.request(rpc, params, None))
+    Some(
+        state
+            .client()
+            .and_then(|client| client.request(rpc, params, None)),
+    )
 }
 
 pub(crate) fn route(
@@ -30,7 +34,7 @@ pub(crate) fn route(
     }
     match (method, path) {
         ("GET", "/management/v1/setup/state") | ("POST", "/management/v1/setup/ensure-ready") => {
-            Ok(state.client.status())
+            Ok(state.client()?.status())
         }
         ("POST", "/management/v1/projects/checkout") => {
             let _lock = state

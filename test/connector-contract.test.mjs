@@ -16,3 +16,13 @@ test('employee has an independent app identity', () => {
   assert.equal(manifest.source.repo, 'baijimu/baijimu-digital-employee-connector');
   assert(manifest.methods.some(m => m.name === 'startThread'));
 });
+
+test('emergency stop is local and workspace isolation is never a remote override', () => {
+  assert.deepEqual(manifest.management.operations.employeeStop, {
+    method: 'POST', path: '/management/employee/stop',
+  });
+  for (const method of manifest.methods) {
+    assert.notEqual(method.name, 'employeeStop');
+    assert.doesNotMatch(JSON.stringify(method.input_schema), /"gitWorktree"|"sandboxPolicy"|"approvalPolicy"/);
+  }
+});
