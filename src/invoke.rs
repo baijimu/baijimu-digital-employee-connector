@@ -144,12 +144,7 @@ pub(crate) fn handle_invoke(
             let Some(input) = body.get("input").cloned() else {
                 return Err(HttpError::new(400, "input is required"));
             };
-            let mut params = merge_params(body, &[]);
-            for key in ["threadId", "turnId"] {
-                if let Some(value) = body.get(key).cloned() {
-                    params[key] = value;
-                }
-            }
+            let mut params = merge_params(body, &["threadId", "turnId"]);
             let turn = params
                 .as_object_mut()
                 .and_then(|map| map.remove("turnId"))

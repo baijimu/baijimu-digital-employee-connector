@@ -109,6 +109,15 @@ def main():
                 task = created["data"]["result"]["thread"]["id"]
                 status, read = request("/invoke/readThread", {"threadId": task})
                 assert status == 200 and read["data"]["result"]["thread"]["id"] == task, read
+                def check_nested_steer(thread):
+                    # No model turn is active. A valid steer must reach Codex, which
+                    # rejects the synthetic turn rather than the connector rejecting its ID.
+                    status, result = request("/invoke/steerTurn", {
+                        "params": {"threadId": thread, "turnId": "inactive"}, "input": "fixture"
+                    })
+                    assert status == 500 and result["error"]["code"] == "CODEX_RPC_ERROR", result
+                check_nested_steer(task)
+
                 def subscribe():
                     req = urllib.request.Request(f"http://127.0.0.1:{port}/streams/notifications", headers={
                         "Authorization":"Bearer "+token, "X-Baijimu-Workspace-Id":"1"})
@@ -147,6 +156,11 @@ def main():
                 dirs=[Path(t["cwd"]) for t in threads]
                 assert dirs[0]!=dirs[1] and all(d.is_relative_to((state/"worktrees").resolve()) for d in dirs)
                 assert all((d/"file").read_text()=="committed" for d in dirs)
+                check_nested_steer(threads[1]["id"])
+                assert request("/invoke/steerTurn", {
+                    "params": {"threadId": task, "turnId": "inactive"}, "input": "fixture"
+                })[0] == 409
+                print("PASS: nested steering in both modes, unrelated thread denied")
                 (dirs[0]/"file").write_text("task edit")
                 assert (dirs[1]/"file").read_text()=="committed" and (cwd/"file").read_text()=="employee draft"
                 assert request("/invoke/steerTurn",{"threadId":task,"input":"must be rejected"})[0]==409

@@ -1,4 +1,4 @@
-# Codex 数字员工连接器 4.1.0
+# Codex 数字员工连接器 4.1.1
 
 应用 ID 为 `digital-employee-connector`。独立托管 Codex app-server，通过私有 stdio 处理任务、轮次、审批和通知，不连接桌面 IPC、桌面 control socket 或共享 daemon。桌面退出不影响此运行时；Connector 停止时其 stdio 关闭，后台子进程随之结束。
 

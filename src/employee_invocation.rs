@@ -89,6 +89,18 @@ pub(crate) fn parameters(path: &str, body: Value, employee: &Employee) -> Result
             return Err(HttpError::new(400, "请求中的 AgentConfig 模型不一致"));
         }
     }
+    if path == "/invoke/steerTurn" {
+        // Resolve the manifest's two ID locations once, before worktree
+        // authorization. Top-level values take precedence, as in merge_params.
+        if let Some(Value::Object(mut nested)) = body.remove("params") {
+            for key in ["threadId", "turnId"] {
+                if let Some(value) = nested.remove(key) {
+                    body.entry(key).or_insert(value);
+                }
+            }
+            body.insert("params".into(), Value::Object(nested));
+        }
+    }
     if path == "/invoke/prepareProject"
         && (body.get("type").and_then(Value::as_str) != Some("LOCAL_DIRECTORY")
             || body.get("directory").and_then(Value::as_str)
@@ -129,6 +141,26 @@ mod tests {
         employee.working_directory = Some("/configured".into());
         employee
     }
+    #[test]
+    fn steering_uses_one_identity_for_authorization_and_dispatch() {
+        for input in [
+            json!({"params":{"threadId":"t","turnId":"u"},"input":"next"}),
+            json!({"threadId":"t","params":{"turnId":"u"},"input":"next"}),
+            json!({"turnId":"u","params":{"threadId":"t"},"input":"next"}),
+            json!({"threadId":"t","turnId":"u","params":{"threadId":"other","turnId":"other"},"input":"next"}),
+        ] {
+            let body = parameters("/invoke/steerTurn", input, &employee()).unwrap();
+            assert_eq!(
+                body,
+                json!({"threadId":"t","turnId":"u","params":{},"input":"next"})
+            );
+        }
+        let invalid = json!({"threadId":"","params":{"threadId":"t"},"input":"next"});
+        let body = parameters("/invoke/steerTurn", invalid, &employee()).unwrap();
+        assert_eq!(body["threadId"], "");
+        assert!(body.pointer("/params/threadId").is_none());
+    }
+
     #[test]
     fn agent_config_is_preserved_and_never_supplied_from_local_state() {
         let body = json!({"threadId":"thread","input":"task","model":"platform-model","params":{"collaborationMode":{"mode":"default","settings":{"model":"platform-model","developer_instructions":"Platform Agent instructions"}}}});
