@@ -1,4 +1,4 @@
-# Codex 数字员工连接器 6.0.0
+# Codex 数字员工连接器 6.1.0
 
 一台专用设备运行一个数字员工。Bridge Agent 负责设备身份、路由和可信调用上下文，平台负责设备方法和会话权限。应用 ID 保持为 `digital-employee-connector`。连接器使用当前系统账号，单独启动 `codex app-server`，通过标准输入输出收发任务。
 
@@ -77,3 +77,7 @@ app-server 的逐条通知不再作为 `codexNotification` 事件上传，而是
 - 带 `Last-Event-ID` 时先补发内存中保留的后续条目（最近 1000 条）；游标来自其他进程运行或已超出保留窗口时，先发 `event: resync`（`id` 为当前位置），消费者需用 `readThread` / `listThreadTurns` 对账。格式错误返回 `400 INVALID_STREAM_CURSOR`。
 - 每 15 秒发送一行注释保活；订阅者积压超过 1024 条会被断开，重连后按游标续传。
 - `codexTurnCompleted`、`codexThreadClosed`、`codexThreadArchived` 仍是业务事件，经宿主事件交接上传。
+
+## 通知流的执行事件
+
+从 6.1.0 起，每条 notification 保留原有 method、params 和游标，增加 execution 对象。contractVersion 为 1.0.0，sourceId 等于该条 SSE 的 id。kind 为 events 时由 threadId 标识设备线程，frames 按顺序提供标准事件。工具完成时携带同一身份的调用及结果，结果正文在 result。重新订阅使用原游标，历史条目保持相同消息 ID。metadata 无对话输出，globalWarning 不绑定会话，invalid 表示无法映射。消费者按版本选择一次，不能在解析失败后再执行原始通知。设备不指定平台会话、用户或授权。

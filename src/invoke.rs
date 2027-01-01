@@ -112,54 +112,15 @@ pub(crate) fn handle_invoke(
             }
             Ok(json!({"result": client.request("thread/resume", params, timeout_ms(body))?}))
         }
-        "/invoke/startTurn" => {
-            let Some(thread_id) = string_field(body, "threadId") else {
-                return Err(HttpError::new(400, "threadId is required"));
-            };
-            let Some(input) = body.get("input").cloned() else {
-                return Err(HttpError::new(400, "input is required"));
-            };
-            let mut params = merge_params(body, &[]);
-            params["threadId"] = Value::String(thread_id);
-            params["input"] = normalize_input(input);
-            if let Some(model) = body.get("model").cloned() {
-                params["model"] = model;
+        "/invoke/startTurn" | "/invoke/steerTurn" | "/invoke/interruptTurn" => {
+            let (method, params) = turn_request(path, body)?;
+            let result = client.request(method, params, timeout_ms(body))?;
+            if path == "/invoke/interruptTurn" {
+                return Ok(json!({"result":result}));
             }
-            if let Some(cwd) = body.get("cwd").cloned() {
-                params["cwd"] = cwd;
-            }
-            Ok(json!({
-                "result": client.request("turn/start", params, timeout_ms(body))?,
-                "recentEvents": client.recent_events(scope.workspace,&json!({"limit": 50})),
-            }))
-        }
-        "/invoke/steerTurn" => {
-            let Some(input) = body.get("input").cloned() else {
-                return Err(HttpError::new(400, "input is required"));
-            };
-            let mut params = merge_params(body, &["threadId", "turnId"]);
-            let turn = params
-                .as_object_mut()
-                .and_then(|map| map.remove("turnId"))
-                .ok_or_else(|| HttpError::new(400, "turnId required"))?;
-            params["expectedTurnId"] = turn;
-            params["input"] = normalize_input(input);
-            Ok(json!({
-                "result": client.request("turn/steer", params, timeout_ms(body))?,
-                "recentEvents": client.recent_events(scope.workspace,&json!({"limit": 50})),
-            }))
-        }
-        "/invoke/interruptTurn" => {
-            let mut params = merge_params(body, &[]);
-            for key in ["threadId", "turnId"] {
-                if let Some(value) = body.get(key).cloned() {
-                    params[key] = value;
-                }
-            }
-            Ok(json!({
-                "result": client.request("turn/interrupt", params, timeout_ms(body))?,
-                "recentEvents": client.recent_events(scope.workspace,&json!({"limit": 50})),
-            }))
+            Ok(
+                json!({"result":result,"recentEvents":client.recent_events(scope.workspace,&json!({"limit":50}))}),
+            )
         }
         "/invoke/respondToRequest" => {
             let reply = serde_json::from_value(body.clone())
@@ -224,6 +185,75 @@ fn list_thread_turns(body: &Value, client: &CodexClient) -> Result<Value, HttpEr
     crate::history::list_turns(&thread_id, params, |params| {
         client.request("thread/turns/list", params, timeout_ms(body))
     })
+}
+
+fn turn_request(path: &str, body: &Value) -> Result<(&'static str, Value), HttpError> {
+    let mut params = merge_params(body, &["threadId"]);
+    if string_field(&params, "threadId").is_none() {
+        return Err(HttpError::new(400, "threadId is required"));
+    }
+    if path == "/invoke/startTurn" {
+        if string_field(body, "threadId").is_none() {
+            return Err(HttpError::new(400, "threadId is required"));
+        }
+        params = merge_params(body, &["threadId", "model", "cwd"]);
+    } else {
+        let target = merge_params(body, &["turnId"]);
+        let turn = string_field(&target, "turnId")
+            .ok_or_else(|| HttpError::new(400, "turnId is required"))?;
+        if path == "/invoke/interruptTurn" {
+            return Ok((
+                "turn/interrupt",
+                json!({"threadId":params["threadId"],"turnId":turn}),
+            ));
+        }
+        if path != "/invoke/steerTurn" {
+            return Err(HttpError::new(400, "invalid turn operation"));
+        }
+        params.as_object_mut().unwrap().remove("turnId");
+        params["expectedTurnId"] = json!(turn);
+    }
+    let input = body
+        .get("input")
+        .ok_or_else(|| HttpError::new(400, "input is required"))?;
+    params["input"] = normalize_input(input.clone());
+    Ok((
+        if path == "/invoke/startTurn" {
+            "turn/start"
+        } else {
+            "turn/steer"
+        },
+        params,
+    ))
+}
+
+#[test]
+fn execution_contract_turn_requests() {
+    let body = json!({"threadId":"thread-1","input":"contract example","model":"fixture","cwd":"/work","params":{"collaborationMode":{"mode":"plan"}}});
+    let (method, params) = turn_request("/invoke/startTurn", &body).unwrap();
+    assert_eq!(method, "turn/start");
+    assert_eq!(
+        params["input"],
+        json!([{"type":"text","text":"contract example"}])
+    );
+    assert_eq!(params["collaborationMode"]["mode"], "plan");
+    for key in ["threadId", "model", "cwd"] {
+        assert_eq!(params[key], body[key]);
+    }
+    for path in ["/invoke/interruptTurn", "/invoke/steerTurn"] {
+        assert!(turn_request(path, &body).is_err());
+        let mut target = body.clone();
+        target["turnId"] = json!("turn-1");
+        let (method, params) = turn_request(path, &target).unwrap();
+        if path == "/invoke/steerTurn" {
+            assert_eq!(method, "turn/steer");
+            assert_eq!(params["expectedTurnId"], "turn-1");
+            assert!(params.get("turnId").is_none());
+        } else {
+            assert_eq!(method, "turn/interrupt");
+            assert_eq!(params, json!({"threadId":"thread-1","turnId":"turn-1"}));
+        }
+    }
 }
 
 fn merge_params(body: &Value, keys: &[&str]) -> Value {

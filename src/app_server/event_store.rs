@@ -85,13 +85,15 @@ impl ConnectorEvent {
     }
 
     fn into_entry(self, stream_id: &str) -> StreamEntry {
-        StreamEntry {
-            cursor: StreamCursor {
-                stream_id: stream_id.to_string(),
-                sequence: self.sequence,
-            },
-            data: self.payload(),
-        }
+        let cursor = StreamCursor {
+            stream_id: stream_id.to_owned(),
+            sequence: self.sequence,
+        };
+        let mut data = self.payload();
+        let id = cursor.encode();
+        let execution = crate::execution::project(&self.method, &self.params, &id);
+        data["execution"] = json!(execution);
+        StreamEntry { cursor, data }
     }
 }
 
@@ -587,7 +589,7 @@ mod stream_tests {
         assert_eq!(sequences(&resumed), vec![2, 3]);
         assert_eq!(
             resumed.backlog[0].data,
-            json!({"sequence":2,"receivedAt":resumed.backlog[0].data["receivedAt"],"method":"item/started","params":{"index":1}})
+            json!({"sequence":2,"receivedAt":resumed.backlog[0].data["receivedAt"],"method":"item/started","params":{"index":1},"execution":{"contractVersion":"1.0.0","sourceId":"test-stream:2","kind":"invalid"}})
         );
         assert!(store
             .subscribe(Some(&cursor("test-stream", 0)))
@@ -645,5 +647,57 @@ mod stream_tests {
             slow.live.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Disconnected)
         ));
+    }
+}
+
+#[cfg(test)]
+mod execution_tests {
+    use super::*;
+    #[test]
+    fn execution_contract_device_stream() {
+        let store = EventStore::in_memory();
+        let sub = store.subscribe(None);
+        let command = json!({"type":"commandExecution","id":"cmd-1","cwd":"/work","command":"pwd","status":"failed","exitCode":1,"aggregatedOutput":"denied"});
+        let reply =
+            json!({"type":"agentMessage","id":"answer-1","text":"answer","phase":"final_answer"});
+        for item in [command, reply] {
+            store.push(
+                "item/completed",
+                json!({"threadId":"thread-1","turnId":"turn-1","item":item}),
+            );
+        }
+        store.push(
+            "turn/completed",
+            json!({"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}),
+        );
+        let live: Vec<_> = sub
+            .live
+            .try_iter()
+            .map(|event| sub.entry(event).data)
+            .collect();
+        let replay = store.subscribe(Some(&StreamCursor::parse("test-stream:0").unwrap()));
+        let retained: Vec<_> = replay.backlog.into_iter().map(|entry| entry.data).collect();
+        assert_eq!(live, retained);
+        assert_eq!(live.len(), 3);
+        let frames: Vec<_> = live
+            .iter()
+            .flat_map(|entry| entry["execution"]["frames"].as_array().unwrap())
+            .collect();
+        assert_eq!(
+            frames
+                .iter()
+                .map(|f| f["type"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["tool-call", "tool-result", "message", "complete"]
+        );
+        assert_eq!(frames[0]["toolUseId"], frames[1]["toolUseId"]);
+        assert_eq!(frames[1]["result"][0]["text"], "denied");
+        assert_eq!(frames[1]["isError"], true);
+        assert!(frames[1].get("content").is_none());
+        assert_eq!(frames[2]["content"][0]["text"], "answer");
+        if let Some(path) = std::env::var_os("EXECUTION_DEVICE_TRACE") {
+            let file = std::fs::File::create_new(path).unwrap();
+            serde_json::to_writer(file, &live).unwrap();
+        }
     }
 }
