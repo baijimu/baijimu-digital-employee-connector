@@ -695,7 +695,10 @@ mod execution_tests {
         assert_eq!(frames[1]["isError"], true);
         assert!(frames[1].get("content").is_none());
         assert_eq!(frames[2]["content"][0]["text"], "answer");
+        let rpc = crate::invoke::execution_contract::snapshot(&live);
         if let Some(path) = std::env::var_os("EXECUTION_DEVICE_TRACE") {
+            let snapshot = std::path::Path::new(&path).with_extension("rpc.json");
+            serde_json::to_writer(std::fs::File::create_new(snapshot).unwrap(), &rpc).unwrap();
             let file = std::fs::File::create_new(path).unwrap();
             serde_json::to_writer(file, &live).unwrap();
         }

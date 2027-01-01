@@ -1,5 +1,10 @@
 //! Stream projection. A device owns thread/item identities, never a platform session ID.
+mod commands;
 mod item;
+mod reply;
+pub use commands::*;
+pub use reply::{attach_reply, project_reply};
+pub const VERSION: &str = "1.0.0";
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -106,16 +111,16 @@ enum Output<'a> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Execution<'a> {
+pub struct Execution<'a> {
     contract_version: &'static str,
     source_id: &'a str,
     #[serde(flatten)]
     output: Output<'a>,
 }
 
-pub(crate) fn project<'a>(method: &str, params: &'a Value, source_id: &'a str) -> Execution<'a> {
+pub fn project<'a>(method: &str, params: &'a Value, source_id: &'a str) -> Execution<'a> {
     Execution {
-        contract_version: "1.0.0",
+        contract_version: VERSION,
         source_id,
         output: decode(method, params, source_id).unwrap_or(Output::Invalid),
     }
@@ -299,6 +304,42 @@ fn metadata(method: &str) -> bool {
             | "windows/worldWritableWarning"
             | "windowsSandbox/setupCompleted"
     )
+}
+
+/// Public device protocol contracts. No installation or session identities.
+pub const EVENT_NAME: &str = "codexNotification";
+pub const PROTOCOL: &str = "codex-app-server";
+
+/// Source metadata used for independent verification even on versioned frames.
+pub fn source_thread(payload: &Value) -> Option<&str> {
+    payload.pointer("/params/threadId").and_then(Value::as_str)
+}
+
+/// Adapter for pre-projection device streams and recorded notifications.
+/// Never reinterpret a present projection, including null or invalid ones.
+pub fn legacy_notification(payload: &Value, source_id: &str) -> Result<Value, &'static str> {
+    if payload.get("execution").is_some() || source_id.is_empty() {
+        return Err("expected an unversioned device notification");
+    }
+    let method = required(payload, "method").ok_or("missing notification method")?;
+    let params = payload
+        .get("params")
+        .ok_or("missing notification parameters")?;
+    let execution = project(method, params, source_id);
+    if matches!(execution.output, Output::Invalid) {
+        return Err("invalid notification");
+    }
+    serde_json::to_value(execution).map_err(|_| "invalid execution event")
+}
+
+/// Distinguish an archived user entry from opaque assistant/tool metadata.
+/// This is a display role, never a claim about the authenticated sender.
+pub fn retained_role(item: &Value) -> &'static str {
+    if item["type"] == "userMessage" {
+        "user"
+    } else {
+        "assistant"
+    }
 }
 
 #[cfg(test)]

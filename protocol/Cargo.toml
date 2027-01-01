@@ -1,0 +1,11 @@
+[package]
+name = "digital-employee-protocol"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Digital employee connector execution mapping for live and recorded data"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

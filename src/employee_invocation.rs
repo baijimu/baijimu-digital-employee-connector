@@ -95,6 +95,18 @@ pub(crate) fn parameters(path: &str, body: Value, home: &str) -> Result<Value, H
             body.insert("params".into(), Value::Object(nested));
         }
     }
+    if path == "/invoke/listThreadTurns" && source.contains_key("execution") {
+        if source["execution"]["contractVersion"] != crate::execution::VERSION
+            || ["params", "limit", "sortDirection", "itemsView"]
+                .iter()
+                .any(|k| source.contains_key(*k))
+        {
+            return Err(HttpError::new(400, "历史命令版本或参数冲突"));
+        }
+        body.insert("limit".into(), json!(20));
+        body.insert("sortDirection".into(), json!("desc"));
+        body.insert("itemsView".into(), json!("full"));
+    }
     if path == "/invoke/prepareProject"
         && (body.get("type").and_then(Value::as_str) != Some("LOCAL_DIRECTORY")
             || !crate::device::same_directory(body.get("directory").and_then(Value::as_str), home))

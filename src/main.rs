@@ -1,7 +1,7 @@
 mod app_server;
 mod codex_binary;
 mod events;
-mod execution;
+use digital_employee_protocol as execution;
 mod history;
 mod invoke;
 mod invoke_dispatch;

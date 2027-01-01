@@ -32,6 +32,13 @@ pub(crate) fn invoke_http(
             )
         }
         "/invoke/prepareProject" => Ok(json!({"directory":home,"projectId":null})),
-        _ => crate::sessions::invoke(path, body, &employee, workspace, &client, &home),
+        _ => {
+            let mut result =
+                crate::sessions::invoke(path, body.clone(), &employee, workspace, &client, &home)?;
+            if let Some(method) = path.strip_prefix("/invoke/") {
+                crate::execution::attach_reply(method, &body, &mut result);
+            }
+            Ok(result)
+        }
     }
 }

@@ -197,6 +197,10 @@ fn turn_request(path: &str, body: &Value) -> Result<(&'static str, Value), HttpE
             return Err(HttpError::new(400, "threadId is required"));
         }
         params = merge_params(body, &["threadId", "model", "cwd"]);
+        if body.get("execution").is_some() {
+            params["collaborationMode"] = crate::execution::turn_settings(body)
+                .map_err(|error| HttpError::new(400, error))?;
+        }
     } else {
         let target = merge_params(body, &["turnId"]);
         let turn = string_field(&target, "turnId")
@@ -564,3 +568,6 @@ mod tests {
         assert_eq!(threads.len(), 2);
     }
 }
+
+#[cfg(test)]
+pub(crate) mod execution_contract;

@@ -2,7 +2,7 @@
   "schemaVersion": "3.0.0",
   "appId": "digital-employee-connector",
   "name": "Codex 数字员工连接器",
-  "version": "6.1.0",
+  "version": "6.2.0",
   "description": "使用专用设备账号的 Codex 环境。新会话从用户主目录开始，已有会话沿用原目录。",
   "icon": {
     "mediaType": "image/png",
@@ -11,7 +11,7 @@
   "source": {
     "type": "github",
     "repo": "baijimu/baijimu-digital-employee-connector",
-    "revision": "v6.1.0"
+    "revision": "v6.2.0"
   },
   "runtime": {
     "type": "process",
@@ -683,6 +683,20 @@
                 ]
               }
             }
+          },
+          "execution": {
+            "type": "object",
+            "properties": {
+              "contractVersion": {
+                "type": "string",
+                "enum": [
+                  "1.0.0"
+                ]
+              }
+            },
+            "required": [
+              "contractVersion"
+            ]
           }
         },
         "additionalProperties": false
@@ -889,6 +903,40 @@
                 ]
               }
             }
+          },
+          "execution": {
+            "type": "object",
+            "properties": {
+              "contractVersion": {
+                "type": "string",
+                "enum": [
+                  "1.0.0"
+                ]
+              },
+              "instructions": {
+                "type": "string"
+              },
+              "reasoningLevel": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "off",
+                  "minimal",
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max",
+                  null
+                ]
+              }
+            },
+            "required": [
+              "contractVersion",
+              "instructions"
+            ]
           }
         },
         "additionalProperties": false
